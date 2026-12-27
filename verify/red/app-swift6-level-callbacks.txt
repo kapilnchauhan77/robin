@@ -1,0 +1,21 @@
+# made by 100x verify mutate
+# command: /usr/bin/swiftc -O -typecheck -parse-as-library -swift-version 6 native/macos/Robin/Sources/*.swift
+# defect: native/macos/Robin/Sources/App.swift:80 edit: Restore the original optional ternaries for the bar and mark level callbacks
+# exit: 1
+# digest: 95327f2d3a4d59d0
+FAIL  app-swift6-level-callbacks. a planted defect made the check fail at native/macos/Robin/Sources/App.swift:80: edit: Restore the original optional ternaries for the bar and mark level callbacks (exit 1)
+native/macos/Robin/Sources/App.swift:80:28: error: failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)
+ 78 |             self?.ears?.onLevel = on ? { v in MainActor.assumeIsolated { self?.levels.send(v) } } : nil
+ 79 |         }
+ 80 |         barUI.onWantsLevel = { [weak self] on in self?.levels.use("bar", on ? { v in self?.barUI.level(v) } : nil) }
+    |                            `- error: failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)
+ 81 |         presence.onWantsLevel = { [weak self] on in self?.levels.use("mark", on ? { v in self?.presence.level(v) } : nil) }
+ 82 |         barUI.onCover = { [weak self] on in self?.presence.covered = on }
+
+native/macos/Robin/Sources/App.swift:81:31: error: failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)
+ 79 |         }
+ 80 |         barUI.onWantsLevel = { [weak self] on in self?.levels.use("bar", on ? { v in self?.barUI.level(v) } : nil) }
+ 81 |         presence.onWantsLevel = { [weak self] on in self?.levels.use("mark", on ? { v in self?.presence.level(v) } : nil) }
+    |                               `- error: failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)
+ 82 |         barUI.onCover = { [weak self] on in self?.presence.covered = on }
+ 83 |         barUI.onTail = { [weak self] t in self?.presence.tail = t }

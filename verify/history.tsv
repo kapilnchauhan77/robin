@@ -869,3 +869,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T04:07:35Z	bench-records	sync	72d0719	32de9e413a8ad7e4	Check the fake model, typed command and load records after the shipped runner began waiting once before each selected goal. The new bench-rest-shipped check covers nonzero idle intervals.	holds
 2026-12-27T04:07:36Z	bench-instant-records	run	72d0719	32de9e413a8ad7e4	exit 0, 4.2 s	holds
 2026-12-27T04:07:40Z	bench-instant-records	sync	72d0719	32de9e413a8ad7e4	Check the fake model, typed command and load records after the shipped runner began waiting once before each selected goal. The new bench-rest-shipped check covers nonzero idle intervals.	holds
+2026-12-27T04:18:05Z	app-swift6-level-callbacks	add	950a83d	6b13c862f325d34b	The full Robin app, including the bar, mark and settings level callbacks in App.swift, typechecks with Swift 6 as a library under release options.	unchecked
+2026-12-27T04:18:24Z	app-swift6-level-callbacks	run	950a83d	6b13c862f325d34b	exit 0, 10.9 s	holds
+2026-12-27T04:18:59Z	app-swift6-level-callbacks	mutate	950a83d	6b13c862f325d34b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/app-swift6-level-callbacks.txt	killed 1 of 1
+2026-12-27T04:20:50Z	waived-native-macos-robin-sources-app-swift	retire	950a83d		The entry point now has an executable Swift 6 compile rule, app-swift6-level-callbacks. A wiring-only waiver no longer describes the level subscriptions in App.swift.	retired

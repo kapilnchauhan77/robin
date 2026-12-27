@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/App.swift",
+    "find": "        barUI.onWantsLevel = { [weak self] on in\n            if on {\n                self?.levels.use(\"bar\") { v in self?.barUI.level(v) }\n            } else {\n                self?.levels.use(\"bar\", nil)\n            }\n        }\n        presence.onWantsLevel = { [weak self] on in\n            if on {\n                self?.levels.use(\"mark\") { v in self?.presence.level(v) }\n            } else {\n                self?.levels.use(\"mark\", nil)\n            }\n        }\n",
+    "replace": "        barUI.onWantsLevel = { [weak self] on in self?.levels.use(\"bar\", on ? { v in self?.barUI.level(v) } : nil) }\n        presence.onWantsLevel = { [weak self] on in self?.levels.use(\"mark\", on ? { v in self?.presence.level(v) } : nil) }\n",
+    "why": "Restore the original optional ternaries for the bar and mark level callbacks"
+  }
+]

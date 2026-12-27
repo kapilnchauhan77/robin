@@ -1228,4 +1228,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:40:09Z	words-cost-dispatch	mutate	acaee39	779196a017adce09	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/words-cost-dispatch.txt	killed 4 of 4
 2026-12-27T20:51:03Z	lookup-cost-resolution	add	3e3f9a8	8ce22eb9c89a15c5	Whole-word prefix priority, ambiguity, suffix matches and fuzzy spelling decisions are preserved across repeated app and website candidates, including Unicode swaps near the edit limit.	unchecked
 2026-12-27T20:51:07Z	lookup-cost-resolution	run	3e3f9a8	8ce22eb9c89a15c5	exit 0, 53.2 s	holds
+2026-12-27T20:52:33Z	classify-cost-routing	add	3e3f9a8	d91adc4db8bd04b9	Preserve typed and spoken routing, chained find tasks, diagram priority, and untrusted known-name follow-ups through actual Engine transitions.	unchecked
+2026-12-27T20:52:37Z	classify-cost-routing	run	3e3f9a8	d91adc4db8bd04b9	exit 0, 62.2 s	holds
 2026-12-27T20:53:26Z	lookup-cost-resolution	mutate	3e3f9a8	8ce22eb9c89a15c5	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/lookup-cost-resolution.txt	killed 4 of 4
+2026-12-27T20:54:43Z	classify-cost-routing	mutate	3e3f9a8	d91adc4db8bd04b9	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/classify-cost-routing.txt	killed 3 of 3

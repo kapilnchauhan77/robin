@@ -1314,25 +1314,40 @@ impl Engine {
             let u = self.utt.as_ref().unwrap();
             let named = wake_rest.is_some() || u.wake_follow;
             // Room talk often begins with "and": without the wake word it counts only right after an open.
-            let cmd = wake_rest.as_ref().unwrap_or(&norm);
-            let cmd = if named || u.after_open { strip_then(cmd) } else { cmd }.to_string();
-            let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
-            let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
-            // A request to deliver a message or retrieve something beyond this screen belongs to the planner.
-            // Keep "tell me what this means" and "find the Save button" in Look.
-            let mut words = cmd.split_whitespace();
-            let typed_order = self.typed && !t.text.contains('?') && match (words.next(), words.next()) {
-                (Some("tell"), Some(who)) => !matches!(who, "me" | "us" | "what" | "who" | "why" | "when" | "how" | "where") && words.next().is_some(),
-                (Some("give"), Some("me")) => matches!(words.next(), Some("a" | "the")) && words.next() == Some("build"),
-                (Some("find"), Some(_)) => words.any(|w| matches!(w, "from" | "for" | "online")),
-                _ => false,
+            let cmd = wake_rest.as_deref().unwrap_or(&norm);
+            let cmd = if named || u.after_open { strip_then(cmd) } else { cmd };
+            let can_select = t.is_final && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused)
+                && board.is_none() && !u.acted && !u.about_robin;
+            let task_goal = if can_select && (named || !paused && (u.follow_ok || u.talking) && !self.look_busy) {
+                let goal = crate::hands::task_goal(cmd, named);
+                // A request to deliver a message or retrieve something beyond this screen belongs to the planner.
+                // Keep "tell me what this means" and "find the Save button" in Look.
+                let asked = t.text.contains('?');
+                let mut words = cmd.split_whitespace();
+                let typed_order = self.typed && !asked && match (words.next(), words.next()) {
+                    (Some("tell"), Some(who)) => !matches!(who, "me" | "us" | "what" | "who" | "why" | "when" | "how" | "where") && words.next().is_some(),
+                    (Some("give"), Some("me")) => matches!(words.next(), Some("a" | "the")) && words.next() == Some("build"),
+                    (Some("find"), Some(_)) => words.any(|w| matches!(w, "from" | "for" | "online")),
+                    _ => false,
+                };
+                let goal = if named {
+                    goal.or_else(|| typed_order.then(|| cmd.to_string()))
+                } else {
+                    goal.filter(|g| cmd.starts_with(g.as_str()))
+                };
+                goal.filter(|g| {
+                    let question = !typed_order && crate::look::question_shaped(cmd, asked)
+                        && g.split_whitespace().next() != Some("find") && !(named && crate::look::beyond_screen(cmd));
+                    !question && !crate::look::is_dismissal(cmd) && !diagram_talk(cmd) && !is_restart(cmd)
+                })
+            } else {
+                None
             };
-            let question = !typed_order && crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
-            let eligible = t.is_final && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused && named) && board.is_none() && !u.acted && !u.about_robin && (named || window)
-                && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
-                && crate::diagram::trigger::parse(&cmd).is_none();
-            let task = match eligible.then(|| crate::hands::task_goal(&cmd, named).or_else(|| typed_order.then(|| cmd.clone()))).flatten() {
-                Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
+            // Both routes ask about the same words. Keep their app resolutions separate because a miss can refresh the index.
+            let is_diagram = task_goal.as_ref().map(|_| crate::diagram::trigger::parse(cmd).is_some());
+            let task = match task_goal {
+                Some(_) if is_diagram == Some(true) => None,
+                Some(_) if grammar::parse(cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
             };
             // "Robin, open the Nori Kitchen chat", "Robin, open Siddarth": not an app, so a task finds it (G1). Only a
@@ -1344,11 +1359,15 @@ impl Engine {
             };
             // Right after an answer such an order counts without the wake word, as untrusted words, when it names something
             // a Mac has or somebody Robin knows. "Open a beer" may be said to anyone.
-            let unnamed = opens(&cmd).filter(|_| u.talking && !self.look_busy && !named);
+            let unnamed = if can_select && task.is_none() && !named && u.talking && !self.look_busy {
+                opens(cmd)
+            } else {
+                None
+            };
             let after_answer = matches!(unnamed, Some(Opens::MacThing | Opens::Unclear));
-            let open_target = t.is_final && (named || after_answer) && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused) && board.is_none() && !u.acted
-                && !u.about_robin && task.is_none() && crate::diagram::trigger::parse(&cmd).is_none()
-                && grammar::parse(&cmd).is_some_and(|p| {
+            let open_target = can_select && (named || after_answer) && task.is_none()
+                && !is_diagram.unwrap_or_else(|| crate::diagram::trigger::parse(cmd).is_some())
+                && grammar::parse(cmd).is_some_and(|p| {
                     let open = p.verb == grammar::Verb::Open;
                     match grammar::resolve(&p, &mut self.index) {
                         None if !named => {
@@ -1370,8 +1389,8 @@ impl Engine {
             // after a dismissal, and as untrusted words (effects need the OK).
             let by_name = wake_rest.is_some() || !held && u.wake_follow;
             let correction = t.is_final && (named || u.follow_ok || u.talking) && !self.drawing && self.teach == crate::teach::Mode::Idle
-                && board.is_none() && !u.acted && !u.about_robin && task.is_none() && !crate::look::is_dismissal(&cmd)
-                && crate::attention::is_correction(&cmd)
+                && board.is_none() && !u.acted && !u.about_robin && task.is_none() && !crate::look::is_dismissal(cmd)
+                && crate::attention::is_correction(cmd)
                 && if by_name { self.task_recent(now, CORRECTION_MS) } else { !self.dismissed && self.task_recent(now, UNNAMED_CORRECTION_MS) };
             if open_target {
                 open_goal = true;
@@ -1380,7 +1399,7 @@ impl Engine {
             } else if correction {
                 open_goal = true;
                 untrusted = !by_name;
-                Some(cmd.clone())
+                Some(cmd.to_string())
             } else {
                 // In the window it may be room talk ("close the door").
                 untrusted = task.is_some() && !by_name && (held || !u.after_open);
@@ -6363,6 +6382,60 @@ mod tests {
         let handoff = say(&mut e, 2000.0, 2, "That's settled. Robyn, Every Monday Back up Metrics.");
         assert_eq!(dots(&handoff), vec![("Every Monday Back up Metrics".into(), 4, false)]);
         assert!(actions(&handoff).is_empty() && hands_hooks(&handoff).is_empty());
+    }
+
+    #[test]
+    fn classify_cost_known_name_after_an_answer_needs_untrusted_hands() {
+        use crate::hands::{Hook, Trust};
+
+        let mut e = answered();
+        e.set_known_names(vec!["cedar vale".into()]);
+        let known = say(&mut e, 11_000.0, 2, "Open Cedar Vale");
+        assert!(matches!(hands_hooks(&known).as_slice(), [Hook::Start { goal, trust: Trust::Untrusted, .. }] if goal == "Open Cedar Vale"));
+        assert!(actions(&known).is_empty() && !leaves(&known));
+
+        let mut e = answered();
+        let unknown = say(&mut e, 11_000.0, 2, "Open Cedar Vale");
+        assert!(hands_hooks(&unknown).is_empty() && actions(&unknown).is_empty());
+        assert_eq!(last_presence(&unknown).0, PresenceState::Error);
+    }
+
+    #[test]
+    fn classify_cost_tell_order_requires_typing_without_question_mark() {
+        use crate::hands::{Hook, Trust};
+
+        let mut e = eng();
+        let voice = say(&mut e, 1000.0, 1, "Robin, Tell Casey the samples arrived");
+        assert!(hands_hooks(&voice).is_empty() && actions(&voice).is_empty());
+
+        let question = e.on_typed(2000.0, "Tell Casey the samples arrived?", &[]);
+        assert!(hands_hooks(&question).is_empty() && actions(&question).is_empty());
+
+        let typed = e.on_typed(3000.0, "Tell Casey the samples arrived", &[]);
+        assert!(matches!(hands_hooks(&typed).as_slice(), [Hook::Start { goal, trust: Trust::User, .. }] if goal == "Tell Casey the samples arrived"));
+        assert!(actions(&typed).is_empty() && !leaves(&typed));
+    }
+
+    #[test]
+    fn classify_cost_find_with_a_second_order_starts_hands() {
+        use crate::hands::{Hook, Trust};
+
+        let out = say(&mut eng(), 1000.0, 1, "Robin, find the coupon and apply it");
+        assert!(matches!(hands_hooks(&out).as_slice(), [Hook::Start { goal, trust: Trust::User, .. }] if goal == "find the coupon and apply it"));
+        assert!(actions(&out).is_empty() && !leaves(&out));
+    }
+
+    #[test]
+    fn classify_cost_make_routes_by_the_requested_result() {
+        use crate::hands::{Hook, Trust};
+
+        let board = say(&mut eng(), 1000.0, 1, "Robin, make a flowchart of invoice approvals");
+        assert!(board.contains(&Out::Diagram(crate::diagram::DiagramCmd::Start { topic: Some("invoice approvals".into()) })));
+        assert!(hands_hooks(&board).is_empty() && actions(&board).is_empty());
+
+        let task = say(&mut eng(), 1000.0, 1, "Robin, make a checklist of invoice approvals");
+        assert!(matches!(hands_hooks(&task).as_slice(), [Hook::Start { goal, trust: Trust::User, .. }] if goal == "make a checklist of invoice approvals"));
+        assert!(!task.iter().any(|out| matches!(out, Out::Diagram(_))) && actions(&task).is_empty());
     }
 
     #[test]

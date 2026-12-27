@@ -375,7 +375,14 @@ fn instant_goal(o: &Opts, case: &Case, goal: usize, first: &First, first_ms: f64
     Some(vec![t.emit(o, base())])
 }
 
-async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, said: &(First, f64)) -> Vec<Value> {
+async fn enter_goal(case: &Case, goal: usize, idle: Duration) -> (First, f64) {
+    if !idle.is_zero() {
+        tokio::time::sleep(idle).await;
+    }
+    bench::entry(case, &case.goals[goal - 1].say).unwrap_or_else(|e| die(2, &e))
+}
+
+async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, entered: Option<(First, f64)>) -> Vec<Value> {
     let mut recs = vec![];
     let base = || {
         let mut b = o.base("turn", &case.case);
@@ -384,19 +391,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     };
     let say = &case.goals[goal - 1].say;
     let mut w = World::new(case.clone(), goal);
-    let (first, first_ms) = said.clone();
-    if o.mode == "shipped" {
-        if let Some(r) = instant_goal(o, case, goal, &first, first_ms) {
-            return r;
-        }
-    }
-    // The model path asks the model even for a phrase that Robin does at once.
-    let hook = match first {
-        First::Task(h) => h,
-        _ => Hook::Start { utt: 0, goal: say.clone(), speech_end: None, trust: Trust::User },
-    };
-
-    // The warm-up of the next session is over, then the Mac rests.
+    // Wait for a warmed session before starting Hands.
     let t0 = Instant::now();
     pools.fast.wake(now_ms());
     while side.spares() == 0 {
@@ -405,7 +400,16 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(o.idle).await;
+    // The model path can warm before entry. The shipped path has already rested and entered to find its route.
+    let (first, first_ms) = match entered {
+        Some(entry) => entry,
+        None => enter_goal(case, goal, o.idle).await,
+    };
+    // The model path asks the model even for a phrase that Robin does at once.
+    let hook = match first {
+        First::Task(h) => h,
+        _ => Hook::Start { utt: 0, goal: say.clone(), speech_end: None, trust: Trust::User },
+    };
     if o.format == Format::Lines {
         return run_lines_goal(o, side, pools, draw, case, goal, &hook, first_ms).await;
     }
@@ -775,32 +779,32 @@ fn main() {
 
 fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: Option<&Path>, side: &Path) {
     case.front().unwrap_or_else(|e| die(2, &e));
-    // Each goal is said to a fresh engine once, as the case says it (typed for C1 and C2), and that is what runs.
-    let said: Vec<(First, f64)> = goals.iter().map(|&g| bench::entry(case, &case.goals[g - 1].say).unwrap_or_else(|e| die(2, &e))).collect();
-    // What Robin does without a model needs no session, no warm-up and no `claude`.
-    if o.mode == "shipped" && said.iter().all(|(f, _)| matches!(f, First::Instant(_) | First::Quick(_))) {
-        let mut recs = vec![];
-        for (&g, (first, ms)) in goals.iter().zip(&said) {
-            recs.extend(instant_goal(o, case, g, first, *ms).unwrap_or_default());
-            if !o.quiet() {
-                break;
-            }
-        }
-        return summary(o, &case.case, &recs);
-    }
-    let real = real.unwrap_or_else(|| die(2, "no claude"));
     // Before the runtime and its threads: `Pool` starts this program as its claude.
-    std::env::set_var(REAL, real);
-    std::env::set_var(SIDE, side);
-    std::env::set_var("ROBIN_CLAUDE", std::env::current_exe().expect("this program has a path"));
+    if let Some(real) = real {
+        std::env::set_var(REAL, real);
+        std::env::set_var(SIDE, side);
+        std::env::set_var("ROBIN_CLAUDE", std::env::current_exe().expect("this program has a path"));
+    }
     let mut side = Side { path: side.into(), at: 0, rest: String::new(), procs: HashMap::new(), warm_tokens: 0, turns: vec![] };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     tokio::task::LocalSet::new().block_on(&rt, async {
-        let brain = Brain::claude_only();
-        let mut pools = Pools { fast: open_pool(&brain, &o.model, &o.effort, o.format), strong: None, brain, keep: Keep::default() };
+        let mut pools = None;
         let mut recs = vec![];
-        for (&g, said) in goals.iter().zip(&said) {
-            recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g, said).await);
+        for &g in goals {
+            let entered = if o.mode == "shipped" { Some(enter_goal(case, g, o.idle).await) } else { None };
+            let instant = entered.as_ref().and_then(|(first, ms)| instant_goal(o, case, g, first, *ms));
+            if let Some(records) = instant {
+                recs.extend(records);
+            } else {
+                let pools = pools.get_or_insert_with(|| {
+                    if real.is_none() {
+                        die(2, "no claude");
+                    }
+                    let brain = Brain::claude_only();
+                    Pools { fast: open_pool(&brain, &o.model, &o.effort, o.format), strong: None, brain, keep: Keep::default() }
+                });
+                recs.extend(run_goal(o, &mut side, pools, draw, case, g, entered).await);
+            }
             if !o.quiet() {
                 break;
             }

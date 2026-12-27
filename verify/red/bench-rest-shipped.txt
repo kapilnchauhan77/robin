@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?set the assigned bench target}" SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q -p robind --test hands_tools -- bench_rest_precedes_each_shipped_typed_goal
+# defect: crates/robind/src/bin/hands-bench.rs:380 edit: Skip the requested idle interval before the engine entry.
+# exit: 101
+# digest: 1e259da472aa7a74
+FAIL  bench-rest-shipped. a planted defect made the check fail at crates/robind/src/bin/hands-bench.rs:380: edit: Skip the requested idle interval before the engine entry. (exit 101)
+running 1 test
+bench_rest_precedes_each_shipped_typed_goal --- FAILED
+
+failures:
+
+---- bench_rest_precedes_each_shipped_typed_goal stdout ----
+
+thread 'bench_rest_precedes_each_shipped_typed_goal' (144500810) panicked at crates/robind/tests/hands_tools.rs:374:13:
+C1 goal 2: record after 38.327125ms, expected at least 150ms
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    bench_rest_precedes_each_shipped_typed_goal
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 7.79s
+
+error: test failed, to rerun pass `-p robind --test hands_tools`

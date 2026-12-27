@@ -1,7 +1,7 @@
 //! The two Hands tools as a person runs them: `hands-bench` (the speed bench) and `hands-eval look` / `plan`. A script
 //! stands in for the model.
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -336,6 +336,43 @@ fn a_typed_goal_done_at_once_says_how_long_to_its_first_action_and_how_many_look
             assert!(*ms > 0.0 && *ms <= t["turn_ms"].as_f64().unwrap() + 1e-6, "{format}: {t}");
         }
         no_private_words(&r, &o);
+    }
+}
+
+#[test]
+fn bench_rest_precedes_each_shipped_typed_goal() {
+    let home = Home::new("bench-rest");
+    let idle_ms = 150;
+    let idle = Duration::from_millis(idle_ms);
+    for (case, selection, goals) in [("C1", "3", &[3][..]), ("C1", "2,3", &[2, 3]), ("C2", "3,2", &[3, 2])] {
+        let started = Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+            .args(["--fixtures", CASES, "--draw", "none", "--claude", "/usr/bin/false", "--assume-load", "4"])
+            .args(["--case", case, "--goals", selection, "--idle-ms", &idle_ms.to_string()])
+            .env("HOME", &home.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let turns: Vec<_> = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| {
+                let received = started.elapsed();
+                let record: Value = serde_json::from_str(&line.unwrap()).expect("bench record is JSON");
+                (received, record)
+            })
+            .filter(|(_, record)| record["kind"] == "turn")
+            .collect();
+        assert!(child.wait().unwrap().success(), "{case} goals {selection}");
+        assert_eq!(turns.len(), goals.len(), "{case} goals {selection}");
+        for (index, ((received, turn), goal)) in turns.iter().zip(goals).enumerate() {
+            assert_eq!(turn["goal"], *goal);
+            assert_eq!(turn["path"], "instant");
+            assert_eq!(turn["correct"], true);
+            let minimum = idle * (index as u32 + 1);
+            assert!(*received >= minimum, "{case} goal {goal}: record after {received:?}, expected at least {minimum:?}");
+        }
     }
 }
 

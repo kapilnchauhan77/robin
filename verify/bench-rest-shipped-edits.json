@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/bin/hands-bench.rs",
+    "find": "tokio::time::sleep(idle).await;",
+    "replace": "tokio::time::sleep(Duration::ZERO).await;",
+    "why": "Skip the requested idle interval before the engine entry."
+  }
+]

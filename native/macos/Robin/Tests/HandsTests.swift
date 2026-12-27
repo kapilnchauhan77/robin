@@ -266,7 +266,7 @@ extension Tests {
         aNewRobindGetsNothingOfTheOldOne()
         aCancelStopsWhatTakesTime()
         everyClickIsTheOneThatWasAskedFor()
-        aDragThatStopsGoesBack()
+        dragTests()
         theWheelTurnsOverTheRightWindow()
         aListOfKeysIsCheckedAsAWhole()
         aMenuItemIsChosenByItsPath()
@@ -305,6 +305,11 @@ extension Tests {
         check(s.events.contains("left down 140,210 x1"), "to the element's place on arrival")
     }
 
+    static func dragTests() {
+        aDragThatStopsGoesBack()
+        aDragKeepsItsDestination()
+    }
+
     static func aDragThatStopsGoesBack() {
         let r = HandsRig(), s = r.screen
         let file = s.add("AXImage", "Letter", CGRect(x: 0, y: 0, width: 20, height: 20)), bin = s.add("AXGroup", "Bin", CGRect(x: 200, y: 100, width: 20, height: 20))
@@ -319,6 +324,74 @@ extension Tests {
         s.events = []
         r.onPause = { _ in }
         check(r.act(["kind": "drag", "from": ["el": "e1"], "to": ["x": 9000.0, "y": 1.0]])["error"] as? String == "off_screen" && s.events.isEmpty, "nothing is picked up without a place to go")
+    }
+
+    static func aDragKeepsItsDestination() {
+        let r = HandsRig(), s = r.screen
+        let frame = CGRect(x: 200, y: 100, width: 20, height: 20)
+        let bin = s.add("AXGroup", "Folder", frame)
+        let start = CGRect(x: 0, y: 0, width: 20, height: 20)
+        let file = s.add("AXImage", "Letter", start)
+        let expect: [String: Any] = ["pid": FakeScreen.app, "role": "AXImage", "label": "Letter"]
+        let element = ["el": "e2"]
+        let point: [String: Any] = ["x": 210, "y": 110]
+        var boundPoint = point
+        boundPoint["under"] = "e2"
+        r.look(["e1": file, "e2": bin])
+        let snapshot = ElementStore.shared.snapshot()
+
+        func drag(_ target: [String: Any], snapshot override: String? = nil) -> [String: Any] {
+            s.events = []
+            return r.act(["kind": "drag", "asked": true, "from": ["el": "e1"], "to": target], expect: expect, snapshot: override ?? snapshot)
+        }
+
+        s.change(bin) { $0.title = "Trash" }
+        check(drag(element)["error"] as? String == "changed" && s.events.isEmpty, "an approved source does not approve a renamed destination")
+        check(drag(boundPoint)["error"] as? String == "changed" && s.events.isEmpty, "a point bound to a renamed control is refused")
+        s.change(bin) { $0.title = "Folder" }
+
+        let cover = s.add("AXGroup", "Folder", frame)
+        check(drag(element)["error"] as? String == "covered" && s.events.isEmpty, "a different control with the same label covers an element destination")
+        check(drag(boundPoint)["error"] as? String == "covered" && s.events.isEmpty, "a point cannot drop on a different control with the same label")
+        s.nodes[s.key(cover)] = nil
+        check(drag(element, snapshot: "expired")["error"] as? String == "stale snapshot" && s.events.isEmpty, "an expired element snapshot cannot start a drag")
+
+        r.hands.pointer = { .zero }
+        r.hands.pointerSpeed = .fast
+        r.onPause = { n in if n == 1 { s.change(bin) { $0.title = "Upload" } } }
+        check(drag(element)["error"] as? String == "changed" && !s.events.contains { $0.contains("down") }, "a rename during gliding prevents mouse down")
+        r.hands.pointerSpeed = .instant
+        s.change(bin) { $0.title = "Folder" }
+
+        s.change(file) { $0.enabled = false }
+        r.onPause = { n in
+            if n == 1 {
+                s.change(file) { $0.enabled = true }
+                s.change(bin) { $0.title = "Upload" }
+            }
+        }
+        check(drag(element)["error"] as? String == "changed" && s.events.isEmpty, "a rename while the source wakes prevents mouse down")
+        s.change(bin) { $0.title = "Folder" }
+
+        r.onPause = { n in if n == 22 { s.change(bin) { $0.title = "Upload" } } }
+        check(drag(element)["error"] as? String == "interrupted" &&
+              s.events.contains("left down 10,10 x1") && s.events.filter { $0.hasPrefix("up") } == ["up 10,10"] &&
+              s.events.suffix(2) == ["drag 10,10", "up 10,10"], "a late rename returns the held item and releases once at its source")
+        s.change(bin) { $0.title = "Folder" }
+        let destination = s.nodes[s.key(bin)]
+        r.onPause = { n in if n == 8 { s.nodes[s.key(bin)] = nil } }
+        check(drag(boundPoint)["error"] as? String == "interrupted" &&
+              s.events.suffix(2) == ["drag 10,10", "up 10,10"] && s.events.filter { $0.hasPrefix("up") }.count == 1,
+              "a bound point whose control disappears releases once at the source")
+        s.nodes[s.key(bin)] = destination
+
+        r.onPause = { n in if n == 22 { s.change(file) { $0.frame = frame } } }
+        check(drag(element)["ok"] as? Bool == true && s.events.last == "up 210,110", "the dragged item can follow the pointer over an unchanged destination")
+        s.change(file) { $0.frame = start }
+        r.onPause = { _ in }
+        check(drag(boundPoint)["ok"] as? Bool == true && s.events.last == "up 210,110", "an unchanged bound point works with a source expectation")
+        s.change(bin) { $0.title = nil }
+        check(drag(point)["ok"] as? Bool == true && s.events.last == "up 210,110", "approved unlabeled coordinates still work")
     }
 
     static func theWheelTurnsOverTheRightWindow() {

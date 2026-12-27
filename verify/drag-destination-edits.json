@@ -1,0 +1,26 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Hands.swift",
+    "find": "        try unchanged(target, act, node)\n        guard node.enabled",
+    "replace": "        guard node.enabled",
+    "why": "ignores the bound destination's original label"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Hands.swift",
+    "find": "let binding = byPoint ? \"under\" : \"el\"",
+    "replace": "let binding = \"el\"",
+    "why": "discards the control bound to a destination point"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Hands.swift",
+    "find": "                do { try checkDrop(target, at: to, byPoint: byPoint, dragged: dragged, act) }\n                catch { throw HErr(\"interrupted\") }",
+    "replace": "",
+    "why": "releases at the destination without checking it after mouse down"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Hands.swift",
+    "find": "            if let dragged, inside(hit, dragged), !inside(target.el, dragged) { return }",
+    "replace": "",
+    "why": "refuses a valid drop when the item being dragged follows the pointer"
+  }
+]

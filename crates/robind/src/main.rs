@@ -46,6 +46,8 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+mod headless;
+
 /// With no app connected for this long, robind exits: it never outlives its app.
 const ALONE_EXIT_MS: f64 = 5000.0;
 /// How long robind waits for the first connection after it starts.
@@ -2058,6 +2060,9 @@ fn ensure_dir(dir: &std::path::Path, private: bool) -> std::io::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Some(status) = headless::run(&std::env::args_os().skip(1).collect::<Vec<_>>()).await {
+        std::process::exit(status);
+    }
     // Look's model sessions live on this thread (spawn_local).
     let local = tokio::task::LocalSet::new();
     if let Err(e) = local.run_until(run()).await {

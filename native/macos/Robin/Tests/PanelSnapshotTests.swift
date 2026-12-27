@@ -8,6 +8,7 @@ extension Tests {
     static func panelSnapshotTests() {
         theFoldersItRefuses()
         theFilesItWrites()
+        aWriteCollisionKeepsTheOtherFile()
         aPictureWithoutItsWordsIsRefused()
     }
 
@@ -65,6 +66,36 @@ extension Tests {
         }
     }
 
+    /// A file can appear after the folder check but before its picture is written.
+    private static func aWriteCollisionKeepsTheOtherFile() {
+        scratch { d in
+            let other = d.appendingPathComponent("second.png")
+            let saved = Data("keep".utf8)
+            guard FileManager.default.createFile(atPath: other.path, contents: saved) else {
+                check(false, "create the competing file")
+                return
+            }
+            let result = PanelSnapshot.write([("first.png", Data([1])), ("second.png", Data([2]))], into: d.path)
+            check(!result.refused && result.problems.count == 1, "the second write must report a failure")
+            check(listing(d) == ["second.png"] && (try? Data(contentsOf: other)) == saved, "roll back only the picture this run wrote")
+        }
+    }
+
+    private static func checkRefusalExit(_ folder: URL) {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.environment = ["ROBIN_ONLY": "panel-snapshot", "ROBIN_PANEL_SNAPSHOT_DIR": folder.path,
+                             "HOME": NSHomeDirectory(), "CFFIXED_USER_HOME": NSHomeDirectory()]
+        child.standardError = FileHandle.nullDevice
+        do {
+            try child.run()
+            child.waitUntilExit()
+            check(child.terminationReason == .exit && child.terminationStatus == 2, "the snapshot command exits 2 for an occupied folder")
+        } catch {
+            check(false, "the snapshot test executable could not start")
+        }
+    }
+
     private static func theFilesItWrites() {
         let said = ["open a new note", "opening notes", "shopping list", "add milk"]
         logHasNone(of: said, but: []) {
@@ -103,6 +134,7 @@ extension Tests {
                 let mine = folder("mine", in: d)
                 let one = mine.appendingPathComponent(PanelSnapshot.fileName(PanelSnapshot.shots[0], "light"))
                 fm.createFile(atPath: one.path, contents: Data("keep".utf8))
+                checkRefusalExit(mine)
                 let out = PanelSnapshot.run(into: mine.path)
                 check(out.refused && (try? Data(contentsOf: one)) == Data("keep".utf8) && listing(mine).count == 1, "a picture of the user's is not replaced and nothing else is written")
                 let dangling = folder("dangling", in: d)
@@ -134,6 +166,13 @@ extension Tests {
         }
         guard var full = pic else { check(false, "the working bar is drawn with its words"); return }
         guard let words = view.subviews.compactMap({ $0 as? NSTextField }).first(where: { $0.stringValue == "Opening Notes\u{2026}" }) else { check(false, "the bar has its status"); return }
+        // A single dark pixel inside the top margin moves only the upper edge.
+        var spill = full
+        let top = Int(PanelSnapshot.pad * PanelSnapshot.scale)
+        let pixel = ((top - 8) * full.width + full.width / 2) * 4
+        for channel in 0..<3 { spill.bytes[pixel + channel] = 0 }
+        let above = PanelSnapshot.problem(of: spill, in: view, barX: PanelSnapshot.pad, level: nil)
+        check(above?.hasPrefix("the bar is not in its place") == true, "a picture that spills into its upper margin is refused")
         let moved = PanelSnapshot.problem(of: full, in: view, barX: PanelSnapshot.pad + 10, level: nil)
         check(moved?.hasPrefix("the bar is not in its place") == true, "a bar that is not where it should be is refused: \(String(describing: moved))")
         let wrongLevel = PanelSnapshot.problem(of: full, in: view, barX: PanelSnapshot.pad, level: 1.75)

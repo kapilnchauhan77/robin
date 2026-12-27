@@ -1,8 +1,8 @@
 # made by 100x verify mutate
 # command: ./scripts/test-swift.sh --panelshots
-# defect: native/macos/Robin/Tests/PanelSnapshot.swift:166 edit: a bar that did not reach its state is accepted
+# defect: native/macos/Robin/Tests/PanelSnapshot.swift:251 edit: the top padding is not looked at
 # exit: 1
-# digest: 101daec938463c5a
-FAIL  panel-snapshot-picture. a planted defect made the check fail at native/macos/Robin/Tests/PanelSnapshot.swift:166: edit: a bar that did not reach its state is accepted (exit 1)
-FAILED line 153: a bar that did not reach the state of its fixture gives no picture
+# digest: 3167bb0eb0b65b83
+FAIL  panel-snapshot-picture. a planted defect made the check fail at native/macos/Robin/Tests/PanelSnapshot.swift:251: edit: the top padding is not looked at (exit 1)
+FAILED line 175: a picture that spills into its upper margin is refused
 1 failed

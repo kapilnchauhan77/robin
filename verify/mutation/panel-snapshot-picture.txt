@@ -13,4 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    native/macos/Robin/Tests/PanelSnapshot.swift:166  edit: a bar that did not reach its state is accepted. exit 1
+  killed    native/macos/Robin/Tests/PanelSnapshot.swift:251  edit: the top padding is not looked at. exit 1

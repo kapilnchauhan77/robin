@@ -125,6 +125,10 @@ enum PanelSnapshot {
             }
         }
         guard problems.isEmpty else { return (false, problems) }
+        return write(files, into: folder)
+    }
+
+    static func write(_ files: [(name: String, data: Data)], into folder: String) -> (refused: Bool, problems: [String]) {
         var made: [URL] = []
         for f in files {
             let u = URL(fileURLWithPath: folder).appendingPathComponent(f.name)

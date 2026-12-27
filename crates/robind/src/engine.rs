@@ -2,7 +2,7 @@
 //!
 //! Rule that governs everything here: Robin never acts when the user did not ask. A slower action is fine.
 use crate::apps::{normalize, AppIndex};
-use crate::attention::{about_person, find_wake, tells_about_robin, Follow, FOLLOW_MS};
+use crate::attention::{about_person, classify_wake, find_wake, Follow, Wake, FOLLOW_MS};
 use crate::audit::{self, Timing};
 use crate::diagram::point::{self, Names};
 use crate::diagram::split::{Part, View};
@@ -1201,14 +1201,22 @@ impl Engine {
         let norm = normalize(&t.text);
         // A stop, or a no to the OK it waits for, while a task is up.
         let ends_task = |r: &str| matches!(crate::hands::reply(r, self.hands), Some(crate::hands::Hook::Stop | crate::hands::Hook::Deny));
+        let wake = classify_wake(&t.text, self.drawing && !self.typed);
+        let about = !self.typed && matches!(wake, Wake::Tells | Wake::AboutPerson);
         // "Open his chat, Robin": the name at the end counts when the rest is a command, a correction (G4), a stop or a "wait".
-        let wake_rest = self.named(&t.text).or_else(|| {
-            let r = crate::attention::trailing_wake(&t.text).filter(|_| t.is_final && !tells_about_robin(&t.text))?;
+        let trailing = || {
+            let r = crate::attention::trailing_wake(&t.text)?;
             let ok = grammar::parse(&r).is_some() || crate::hands::task_goal(&r, true).is_some() || crate::teach::start(&r).is_some() || ends_task(&r)
                 || crate::hands::reply(&r, self.hands) == Some(crate::hands::Hook::Pause)
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
-        });
+        };
+        let wake_rest = match wake {
+            Wake::Addressed(rest) => Some(rest),
+            _ if self.typed => Some(norm.clone()),
+            Wake::None | Wake::AboutPerson if t.is_final => trailing(),
+            _ => None,
+        };
         // The frame has no speech start time. It cannot answer a card or resume a paused task.
         if held && self.held_task_blocked() {
             use crate::hands::{self, Hook};
@@ -1263,7 +1271,6 @@ impl Engine {
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
-        let about = !self.typed && (tells_about_robin(&t.text) || self.drawing && about_person(&t.text));
         if let Some(u) = self.utt.as_mut() {
             // A partial may read as talk about Robin until its "?" arrives ("Robin did I miss anything").
             u.about_robin = about;
@@ -1284,12 +1291,16 @@ impl Engine {
         // name still wins ("Robin, open Notes" opens Notes even with a Notes box on the board).
         let board = {
             let u = self.utt.as_ref().unwrap();
-            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let addressed = wake_rest.is_some() || u.wake_follow;
-            let own = crate::diagram::trigger::parse(&cmd).is_some() || is_restart(&cmd) || stops_drawing(&cmd) || stops_by_name(&cmd);
-            match (self.drawing && addressed && !own && !u.acted).then(|| board_intent(&cmd, &self.board, &self.board_labels)).flatten() {
-                Some(BoardIntent::Draw) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()) => None,
-                b => b,
+            if self.drawing && addressed && !u.acted {
+                let cmd = wake_rest.as_deref().unwrap_or(&norm);
+                let own = crate::diagram::trigger::parse(cmd).is_some() || is_restart(cmd) || stops_drawing(cmd) || stops_by_name(cmd);
+                match (!own).then(|| board_intent(cmd, &self.board, &self.board_labels)).flatten() {
+                    Some(BoardIntent::Draw) if grammar::parse(cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()) => None,
+                    b => b,
+                }
+            } else {
+                None
             }
         };
         // Hands (docs/HANDS.md 1.1): a final utterance for Robin that starts with a task verb, when the grammar,
@@ -1736,50 +1747,51 @@ impl Engine {
         // here). A running task is left alone unless the user named the place themselves.
         if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || !held && u.wake_follow || self.typed) {
             use crate::route::{self, Route};
-            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
-            let goal = crate::hands::raw_goal(&t.text, &cmd);
-            let plain = grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_none()
-                && !crate::look::is_dismissal(&cmd) && !is_restart(&cmd) && crate::diagram::trigger::parse(&cmd).is_none();
-            let d = route::decide(&goal, &self.front_name, &self.projects, crate::hands::Trust::User);
-            let running = self.hands != crate::hands::Mode::Idle;
-            let sent = match &d.route {
-                _ if !plain => None,
-                Route::Dot { rule } if d.named || !running => Some(Out::Dot(crate::dot::Hook::Ask { words: d.words.clone(), rule: *rule, named: d.named })),
-                Route::Codex { .. } if (d.named || !running) && d.words.split_whitespace().count() >= 2 => {
-                    Some(Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question: d.words.clone() }))
-                }
-                _ => None,
-            };
-            let here = plain && sent.is_none() && d.named && d.route == Route::Here && !running && !d.words.is_empty()
-                && (self.typed || crate::hands::task_goal(&normalize(&d.words), true).is_some());
-            if sent.is_some() || here {
-                u.acted = true;
-                u.for_robin = true;
-                u.final_seen = true;
-                self.idle_at = None;
-                self.follow.touch(now);
-                self.talk_chain = 0;
-                self.dismissed = false;
-                match sent {
-                    Some(o) => {
-                        presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
-                        out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
-                        // A typed order and a one-sentence microphone press give no permission for room speech.
-                        // An explicit handoff can already be running. Only join a spoken suggestion still on its card.
-                        self.cont = (!held && !self.typed && wake_rest.is_some() && !d.named).then(|| Cont {
-                            to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now),
-                        });
-                        out.push(o);
+            let cmd = wake_rest.as_deref().unwrap_or(&norm);
+            let plain = grammar::parse(cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_none()
+                && !crate::look::is_dismissal(cmd) && !is_restart(cmd) && crate::diagram::trigger::parse(cmd).is_none();
+            if plain {
+                let goal = crate::hands::raw_goal(&t.text, cmd);
+                let d = route::decide(&goal, &self.front_name, &self.projects, crate::hands::Trust::User);
+                let running = self.hands != crate::hands::Mode::Idle;
+                let sent = match &d.route {
+                    Route::Dot { rule } if d.named || !running => Some(Out::Dot(crate::dot::Hook::Ask { words: d.words.clone(), rule: *rule, named: d.named })),
+                    Route::Codex { .. } if (d.named || !running) && d.words.split_whitespace().count() >= 2 => {
+                        Some(Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question: d.words.clone() }))
                     }
-                    None => {
-                        out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
-                        out.push(Out::Here);
-                        self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
-                        out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal: d.words.clone(), speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+                    _ => None,
+                };
+                let here = sent.is_none() && d.named && d.route == Route::Here && !running && !d.words.is_empty()
+                    && (self.typed || crate::hands::task_goal(&normalize(&d.words), true).is_some());
+                if sent.is_some() || here {
+                    u.acted = true;
+                    u.for_robin = true;
+                    u.final_seen = true;
+                    self.idle_at = None;
+                    self.follow.touch(now);
+                    self.talk_chain = 0;
+                    self.dismissed = false;
+                    match sent {
+                        Some(o) => {
+                            presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                            out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
+                            // A typed order and a one-sentence microphone press give no permission for room speech.
+                            // An explicit handoff can already be running. Only join a spoken suggestion still on its card.
+                            self.cont = (!held && !self.typed && wake_rest.is_some() && !d.named).then(|| Cont {
+                                to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now),
+                            });
+                            out.push(o);
+                        }
+                        None => {
+                            out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
+                            out.push(Out::Here);
+                            self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
+                            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal: d.words.clone(), speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+                        }
                     }
+                    self.close_utt(now, &mut out);
+                    return out;
                 }
-                self.close_utt(now, &mut out);
-                return out;
             }
         }
         // Notifications (notify.rs): "Robin, what did I miss?" always; "Robin, do it" / "Robin, reply to her" right after
@@ -6288,6 +6300,69 @@ mod tests {
         let mut e = eng();
         e.set_front_app(Some(app));
         e
+    }
+
+    #[test]
+    fn wake_cost_first_sentence_addresses_the_whole_utterance() {
+        let mut e = at_front("Notes");
+        let out = say(&mut e, 1000.0, 1, "Okay, Robyn! Zoom In.");
+        assert!(matches!(hands_hooks(&out).as_slice(), [crate::hands::Hook::Quick { utt: 1, goal, .. }] if goal == "Zoom In"));
+        assert_eq!(key_of(&out).as_deref(), Some("cmd+="));
+        assert!(actions(&out).is_empty() && !leaves(&out));
+    }
+
+    #[test]
+    fn wake_cost_typed_shortcut_preserves_the_open_speech_utterance() {
+        let mut e = at_front("Notes");
+        let partial = e.on_transcript(1000.0, &tr(1, "That can wait. Robyn, Zoom Out", false, None, 1000.0));
+        assert!(hands_hooks(&partial).is_empty() && actions(&partial).is_empty());
+
+        let typed = e.on_typed(1100.0, "Save it", &[]);
+        assert_eq!(typed_as(&typed), TypedAs::Command);
+        assert_eq!(key_of(&typed).as_deref(), Some("cmd+s"));
+        assert!(quick(&typed).is_some_and(|q| q.asks));
+
+        let out = say(&mut e, 1200.0, 1, "That can wait. Robyn, Zoom Out.");
+        assert!(matches!(hands_hooks(&out).as_slice(), [crate::hands::Hook::Quick { utt: 1, goal, .. }] if goal == "Zoom Out"));
+        assert_eq!(key_of(&out).as_deref(), Some("cmd+-"));
+    }
+
+    #[test]
+    fn wake_cost_room_talk_and_board_orders_have_distinct_results() {
+        let mut e = eng();
+        e.set_drawing(true);
+        e.set_board(&names(&["Queue"]));
+
+        let room = say(&mut e, 1000.0, 1, "Robyn owns the queue.");
+        assert!(!e.addressed(1));
+        assert!(actions(&room).is_empty() && requests(&room).is_empty() && looks(&room).is_empty());
+
+        let order = say(&mut e, 2000.0, 2, "Robyn, where is the Queue box?");
+        assert_eq!(requests(&order), ["where is the queue box"]);
+        assert!(actions(&order).is_empty());
+        assert!(!looks(&order).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(_), .. })));
+
+        let stop = say(&mut e, 3000.0, 3, "That is settled. Robyn stopped drawing.");
+        assert!(stop.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
+        assert!(requests(&stop).is_empty());
+
+        e.set_drawing(false);
+        let screen = say(&mut e, 4000.0, 4, "Robyn, where is the Queue box?");
+        assert!(requests(&screen).is_empty());
+        assert!(looks(&screen).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. })));
+    }
+
+    #[test]
+    fn wake_cost_resolved_app_takes_priority_over_a_schedule() {
+        let path = "/Applications/Metrics Every Monday.app";
+        let mut e = Engine::new(AppIndex::from_entries(vec![AppEntry::new(path.into(), Some("example.metrics"))]));
+        let app = say(&mut e, 1000.0, 1, "Start Metrics Every Monday, Robyn.");
+        assert!(matches!(actions(&app).as_slice(), [Outgoing::Action { action: Action::OpenApp { path: opened }, .. }] if opened.as_str() == path));
+        assert!(!leaves(&app) && hands_hooks(&app).is_empty());
+
+        let handoff = say(&mut e, 2000.0, 2, "That's settled. Robyn, Every Monday Back up Metrics.");
+        assert_eq!(dots(&handoff), vec![("Every Monday Back up Metrics".into(), 4, false)]);
+        assert!(actions(&handoff).is_empty() && hands_hooks(&handoff).is_empty());
     }
 
     #[test]

@@ -1,0 +1,33 @@
+# made by 100x verify mutate
+# command: bash verify/wake-cost-check.sh all
+# defect: crates/robind/src/attention.rs:148 edit: Discard the rest of the utterance after a wake in the first sentence.
+# exit: 101
+# digest: 3893f25f2657ba9e
+FAIL  wake-cost-dispatch. a planted defect made the check fail at crates/robind/src/attention.rs:148: edit: Discard the rest of the utterance after a wake in the first sentence. (exit 101)
+Predator hands wake32 2026-12-27T20:26:44Z logs/hands.8PFiYS
+    Finished `test` profile [unoptimized] target(s) in 10.09s
+test engine::tests::wake_cost_first_sentence_addresses_the_whole_utterance ... FAILED
+test engine::tests::wake_cost_resolved_app_takes_priority_over_a_schedule ... FAILED
+test engine::tests::wake_cost_typed_shortcut_preserves_the_open_speech_utterance ... FAILED
+test engine::tests::wake_cost_room_talk_and_board_orders_have_distinct_results ... FAILED
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 1776 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m10.146s
+user	0m0.001s
+sys	0m0.004s
+
+
+failures:
+    engine::tests::wake_cost_first_sentence_addresses_the_whole_utterance
+    engine::tests::wake_cost_resolved_app_takes_priority_over_a_schedule
+    engine::tests::wake_cost_room_talk_and_board_orders_have_distinct_results
+    engine::tests::wake_cost_typed_shortcut_preserves_the_open_speech_utterance
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 1776 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m10.146s
+user	0m0.001s
+sys	0m0.004s
+Remote hands exited 101

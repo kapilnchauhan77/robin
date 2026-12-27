@@ -1217,3 +1217,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:12:00Z	name-cost-resolution	add	f4ac414	f423e20faf4c357f	Fuzzy open resolution returns the expected app or site for a unique match and refuses matches beyond the cutoff or with a close runner-up.	unchecked
 2026-12-27T20:12:04Z	name-cost-resolution	run	f4ac414	f423e20faf4c357f	exit 0, 47.6 s	holds
 2026-12-27T20:14:01Z	name-cost-resolution	mutate	f4ac414	f423e20faf4c357f	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/name-cost-resolution.txt	killed 4 of 4
+2026-12-27T20:23:44Z	wake-cost-dispatch	add	b18a4bf	de17f69a2dbda673	Sampled Engine inputs preserve speech and typed shortcut dispatch, save approval, room-talk refusal, board and screen routing, and app priority over a scheduled handoff.	unchecked
+2026-12-27T20:23:48Z	wake-cost-dispatch	run	b18a4bf	de17f69a2dbda673	exit 0, 56.8 s	holds
+2026-12-27T20:29:42Z	wake-cost-dispatch	mutate	b18a4bf	de17f69a2dbda673	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/wake-cost-dispatch.txt	killed 4 of 4

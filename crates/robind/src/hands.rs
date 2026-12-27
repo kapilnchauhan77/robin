@@ -551,6 +551,7 @@ For a temporary screen annotation, reply with only {"action":{...}}. Examples of
 {"kind":"circle","el":"e1","label":"Start here"} or {"kind":"arrow","el":"e2","label":"Next"}
 {"kind":"box","el":"e3"} or {"kind":"box","x":40,"y":80,"w":120,"h":40}
 {"kind":"highlight","el":"e4"} or {"kind":"note","el":"e5","text":"Check this"}
+{"kind":"note","text":"Back in five"} puts a note at the top of the current display without a target.
 {"kind":"draw","points":[[40,80],[160,120]]} or {"kind":"clear"}
 Use current screenshot pixels for a box by coordinates or a path. Keep labels and notes short. Each annotation takes one turn and only changes the overlay.
 Prefer element ids over clicks, and keyboard shortcuts when you know them.
@@ -4952,6 +4953,132 @@ mod tests {
             Outgoing::CaptureScreen { .. } | Outgoing::Presence { .. } => false,
             _ => panic!("unexpected outgoing message during an annotation"),
         }).collect()
+    }
+
+    #[test]
+    fn json_note_renders_once_at_the_display_origin_then_relooks() {
+        for (display, crop, reply, expected, color) in [
+            (
+                Rect { x: -640.0, y: 80.0, w: 640.0, h: 400.0 },
+                None,
+                r#"{"action":{"kind":"note","text":"Back in five"}}"#,
+                (-616.0, 104.0),
+                None,
+            ),
+            (
+                Rect { x: 100.5, y: -50.0, w: 640.0, h: 400.0 },
+                Some(Rect { x: 250.0, y: 40.0, w: 320.0, h: 200.0 }),
+                r#"{"action":{"kind":"note","text":"Back in five","color":"blue"}}"#,
+                (124.5, -26.0),
+                Some("#007AFF"),
+            ),
+        ] {
+            let mut h = hands();
+            h.set_sees_images(crop.is_some());
+            let mut sc = json_note_screen(&mut h);
+            sc.display = Some(display);
+            sc.crop = crop;
+            if crop.is_none() {
+                sc.image_b64 = None;
+                sc.width = 0.0;
+                sc.height = 0.0;
+            }
+            let job = json_view_next(&mut h, 1050.0, &sc);
+            let out = json_view_reply(&mut h, &job, 1060.0, reply);
+            json_ink_only_visual(&out);
+            let messages: Vec<_> = sends(&out).into_iter().filter(|m| !matches!(m, Outgoing::Presence { .. })).collect();
+            let [
+                Outgoing::Ink { id, marks, ttl_ms, add: true },
+                Outgoing::CaptureScreen { ax: true, look, .. },
+            ] = messages.as_slice() else { panic!("expected one note followed by a fresh capture") };
+            assert_eq!(id, &format!("{}.k0", job.id));
+            assert_eq!(*ttl_ms, look::INK_TTL_MS);
+            assert!(look.settle.is_none());
+            let [mark] = marks.as_slice() else { panic!("expected one mark") };
+            assert_eq!((mark.kind, mark.text.as_deref()), (look::MarkKind::Note, Some("Back in five")));
+            assert_eq!((mark.x, mark.y), expected);
+            assert_eq!((mark.w, mark.h, mark.el.as_deref(), mark.color.as_deref()), (0.0, 0.0, None, color));
+            assert!(task_rec(&out).is_none() && h.take_jobs().is_empty());
+
+            assert!(json_view_reply(&mut h, &job, 1061.0, reply).is_empty());
+            assert!(h.on_screen(1062.0, &sc).is_empty() && h.take_jobs().is_empty());
+            sc.id = cap(&out);
+            sc.snapshot = Some("s2".into());
+            let next = json_view_next(&mut h, 1070.0, &sc);
+            let prompt = next.content.as_array().unwrap().last().unwrap()["text"].as_str().unwrap();
+            assert!(prompt.contains("1. note ok"));
+            assert!(json_view_reply(&mut h, &job, 1071.0, reply).is_empty());
+            let done = json_view_reply(&mut h, &next, 1072.0, r#"{"done":true}"#);
+            assert_eq!(task_rec(&done).unwrap()["why"], "done");
+            assert!(!sends(&done).iter().any(|m| matches!(m, Outgoing::Ink { .. } | Outgoing::ClearInk)));
+        }
+    }
+
+    fn json_note_screen(h: &mut Hands) -> Screen {
+        let start = h.on_hook(1000.0, &Hook::Start {
+            utt: 1, goal: "Display a temporary note saying Back in five".into(), speech_end: None, trust: Trust::User,
+        });
+        let mut sc = screen(&cap(&start), std_els());
+        sc.task = Some(sc.id.split_once('.').unwrap().0.into());
+        sc
+    }
+
+    #[test]
+    fn json_note_refuses_explicit_or_ambiguous_invalid_targets() {
+        let too_long = json!({"action": {"kind": "note", "text": "é".repeat(61)}}).to_string();
+        for (index, reply) in [
+            r#"{"action":{"kind":"note","text":"Back in five","el":null}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five","el":7}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five","el":""}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five","el":"e404"}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five","el":"e404","\u0065l":"e1"}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five"},"action":{"kind":"press","el":"e1"}}"#,
+            r#"{"action":{"kind":"note","text":"Back in five","color":"cerulean"}}"#,
+            r#"{"action":{"kind":"note","text":" "}}"#,
+            &too_long,
+        ].into_iter().enumerate() {
+            let mut h = hands();
+            let sc = json_note_screen(&mut h);
+            let job = json_view_next(&mut h, 1050.0, &sc);
+            let out = json_view_reply(&mut h, &job, 1060.0, reply);
+            assert!(json_ink_only_visual(&out).is_empty(), "invalid reply case {index} drew ink");
+            assert!(!sends(&out).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })));
+            assert_eq!(h.take_jobs().len(), 1);
+        }
+    }
+
+    #[test]
+    fn json_note_requires_a_display_with_a_representable_interior_anchor() {
+        let frame = Rect { x: 100.0, y: 100.0, w: 640.0, h: 400.0 };
+        for (index, (display, rejected_by_capture)) in [
+            (None, true),
+            (Some(Rect { w: 0.0, ..frame }), true),
+            (Some(Rect { h: -1.0, ..frame }), true),
+            (Some(Rect { w: f64::NAN, ..frame }), true),
+            (Some(Rect { x: f64::NAN, ..frame }), false),
+            (Some(Rect { h: f64::INFINITY, ..frame }), false),
+            (Some(Rect { x: f64::MAX / 2.0, w: f64::MAX, ..frame }), false),
+            (Some(Rect { x: 1e20, w: 1e10, ..frame }), false),
+            (Some(Rect { w: 24.0, ..frame }), false),
+            (Some(Rect { h: 23.5, ..frame }), false),
+            (Some(Rect { x: -24.0, y: -24.0, ..frame }), false),
+        ].into_iter().enumerate() {
+            let mut h = hands();
+            let mut sc = json_note_screen(&mut h);
+            sc.display = display;
+            let capture = h.on_screen(1050.0, &sc);
+            let jobs = h.take_jobs();
+            if rejected_by_capture {
+                assert!(jobs.is_empty());
+                assert_eq!(task_rec(&capture).unwrap()["why"], "bad_screen");
+            } else {
+                let [job] = jobs.as_slice() else { panic!("expected a plan in display case {index}") };
+                let out = json_view_reply(&mut h, job, 1060.0, r#"{"action":{"kind":"note","text":"Back in five"}}"#);
+                assert!(json_ink_only_visual(&out).is_empty(), "unsafe display case {index} drew ink");
+                let retry = h.take_jobs().pop().unwrap();
+                assert!(retry.content[1]["text"].as_str().unwrap().contains("no safe place for a note"));
+            }
+        }
     }
 
     #[test]

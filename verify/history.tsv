@@ -1232,3 +1232,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:52:37Z	classify-cost-routing	run	3e3f9a8	d91adc4db8bd04b9	exit 0, 62.2 s	holds
 2026-12-27T20:53:26Z	lookup-cost-resolution	mutate	3e3f9a8	8ce22eb9c89a15c5	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/lookup-cost-resolution.txt	killed 4 of 4
 2026-12-27T20:54:43Z	classify-cost-routing	mutate	3e3f9a8	d91adc4db8bd04b9	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/classify-cost-routing.txt	killed 3 of 3
+2026-12-27T21:05:37Z	json-note-flow	add	3e3f9a8	1816994884bfaed3	A fresh standalone JSON note draws once at the display anchor, requests a fresh capture before continuing, and ignores replay. Invalid targets or unsafe display geometry emit no ink.	unchecked
+2026-12-27T21:05:43Z	json-note-flow	run	3e3f9a8	1816994884bfaed3	exit 1, 54.9 s	broken
+2026-12-27T21:07:08Z	json-note-flow	run	3e3f9a8	1816994884bfaed3	exit 0, 1.9 s	holds
+2026-12-27T21:08:24Z	json-note-flow	mutate	3e3f9a8	1816994884bfaed3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/json-note-flow.txt	killed 3 of 3

@@ -293,31 +293,41 @@ struct Tests {
             check(k.needed > 10 && k.shown >= k.needed, "\(n): all \(k.needed) lines show, not \(k.shown)")
             let f = card.frame ?? .zero
             check(f.width > 0 && usable.contains(f), "\(n): the whole card is on the screen")
-            check(button("Open\(n)") != nil, "\(n): the Open button is there")
+            check(button("Open\(n)") != nil && button("No\(n)") != nil, "\(n): both buttons are there")
             pump(0.6)
             let sent = answers { _ = button("Open\(n)")?.accessibilityPerformPress() }
             check(sent.map { $0["ok"] as? Bool } == [true] && sent.first?["id"] as? String == "d\(n)", "\(n): Open approves the card the user read")
         }
 
-        // Removing just the buttons would leave a spoken yes active in the daemon. Send a single no, even for
-        // short lines separated by newlines, and leave nothing for a later Return, click or timeout to answer.
-        let stem = String(repeating: "word ", count: Int(usable.height) * 3)
-        for (i, body) in [stem, String(repeating: "folder/\n", count: Int(usable.height))].enumerated() {
-            let id = "dC\(i)"
-            let cancelled = answers {
-                card.show(id: id, text: "Open /\(body)file.txt? Click “Open” or say “yes”.", yes: "OpenC", no: "NoC", ttlMs: 60_000, options: ["OptC"])
+        let pillTop = target.safeAreaInsets.top > 0 ? target.frame.maxY - target.safeAreaInsets.top - 6 : usable.maxY - 6
+        let left = pillTop - usable.minY - 8 - 28 - 22 - 42
+        let lineHeight = lines(sl).one
+
+        // Leave room for two lines under the bar. The words need at least three even at full screen width.
+        // Short lines with explicit breaks must also send one no and clear the choice.
+        do {
+            let markHeight = card.markHeight
+            card.markHeight = { left - 2 * lineHeight }
+            defer { card.markHeight = markHeight }
+
+            let wordWidth = ("word" as NSString).size(withAttributes: [.font: sl.font!]).width
+            let words = String(repeating: "word ", count: 3 * Int(ceil(usable.width / wordWidth)))
+            let folders = String(repeating: "folder/\n", count: 4)
+            for (i, body) in [words, folders].enumerated() {
+                let id = "dC\(i)"
+                let cancelled = answers {
+                    card.show(id: id, text: "Open /\(body)file.txt? Click “Open” or say “yes”.", yes: "OpenC", no: "NoC", ttlMs: 60_000, options: ["OptC"])
+                }
+                check(cancelled.map { $0["ok"] as? Bool } == [false] && cancelled.first?["id"] as? String == id, "C: the daemon gets one no when the full text cannot fit")
+                check(card.isGone(id) && !card.takesKeys && card.frame == nil, "C: no approval is pending")
+                check(button("OpenC") == nil && button("OptC") == nil && button("NoC") == nil, "C: all controls have gone")
+                check(returnKey().isEmpty, "C: Return sends no second reply")
             }
-            check(cancelled.map { $0["ok"] as? Bool } == [false] && cancelled.first?["id"] as? String == id, "C: the daemon gets one no when the full text cannot fit")
-            check(card.isGone(id) && !card.takesKeys && card.frame == nil, "C: no approval is pending")
-            check(button("OpenC") == nil && button("OptC") == nil && button("NoC") == nil, "C: all controls have gone")
-            check(returnKey().isEmpty, "C: Return sends no second reply")
         }
 
         // Shrink the room left by the bar. A bounded path can still fit if the card widens.
         let narrow = "Open \(unbroken)?"
-        let pillTop = target.safeAreaInsets.top > 0 ? target.frame.maxY - target.safeAreaInsets.top - 6 : usable.maxY - 6
-        let left = pillTop - usable.minY - 8 - 28 - 22 - 42
-        let available = 24 * lines(sl).one
+        let available = 24 * lineHeight
         if usable.width > 840 && left > available {
             card.markHeight = { left - available }
             card.show(id: "dWide", text: narrow, yes: "View", no: "Cancel", ttlMs: 60_000)

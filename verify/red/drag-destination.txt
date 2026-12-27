@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --drag
+# defect: native/macos/Robin/Sources/Hands.swift:1349 edit: ignores the bound destination's original label
+# exit: 1
+# digest: 66591b16bdd1203d
+FAIL  drag-destination. a planted defect made the check fail at native/macos/Robin/Sources/Hands.swift:1349: edit: ignores the bound destination's original label (exit 1)
+2026-12-27 08:14:53.623 [robin] act h1.1 kind=drag ok=true ms=20
+2026-12-27 08:14:53.630 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.630 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.631 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.631 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.631 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.631 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.631 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.632 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.632 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.633 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.633 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-27 08:14:53.634 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.634 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-27 08:14:53.634 [robin] act h1.1 kind=drag ok=true ms=0
+FAILED line 349: an approved source does not approve a renamed destination
+FAILED line 350: a point bound to a renamed control is refused
+FAILED line 362: a rename during gliding prevents mouse down
+FAILED line 373: a rename while the source wakes prevents mouse down
+FAILED line 377: a late rename returns the held item and releases once at its source
+5 failed

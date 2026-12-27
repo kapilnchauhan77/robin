@@ -1340,16 +1340,47 @@ final class Hands {
         ring(p)
     }
 
+    /// Checks the destination against the look that named it. `expect` belongs to the source of the drag.
+    private func checkDrop(_ target: AXEntry, at p: CGPoint, byPoint: Bool, dragged: AXUIElement? = nil, _ act: RunningAct) throws {
+        guard !ownsPoint(p) else { throw HErr(ownInFront) }
+        guard let node = ax.node(target.el), AXSnapshot.role(node) == target.role else {
+            throw act.error("changed", old: "the control changed")
+        }
+        try unchanged(target, act, node)
+        guard node.enabled else { throw HErr("disabled") }
+        guard let hit = hitAt(p) else { throw HErr("no element at point") }
+        if inside(hit, target.el) { return }
+
+        // A point hit can name a group around the control. During a drag it can also name the item being dragged.
+        // In either case the destination still has to be at the drop point.
+        if let frame = node.frame, visible(target.el, frame)?.contains(p) == true {
+            if byPoint, inside(target.el, hit) { return }
+            if let dragged, inside(hit, dragged), !inside(target.el, dragged) { return }
+        }
+        throw act.error("covered", old: "a different element is at that point")
+    }
+
     /// Holds the button down all the way. When it has to stop, it goes back and lets go where it began.
     private func drag(_ a: [String: Any], _ act: RunningAct) async throws {
-        var to = try await point(end(a, "to"), act, judged: false), from = try await point(end(a, "from"), act)
+        let destination = end(a, "to"), origin = end(a, "from")
+        let byPoint = destination["el"] == nil
+        let binding = byPoint ? "under" : "el"
+        let target = destination[binding] == nil ? nil : try entry(destination, binding)
+        var to = try await point(destination, act, judged: false), from = try await point(origin, act)
         if pointerSpeed != .instant {
             try await glide(to: from, act)
             // The screen had time to change.
-            (to, from) = (try await point(end(a, "to"), act, judged: false), try await point(end(a, "from"), act))
+            (to, from) = (try await point(destination, act, judged: false), try await point(origin, act))
         }
         // Letting go over an item of an open menu chooses it.
         if let el = ax.at(to) { try await guardPaste(el, act) }
+        var dragged: AXUIElement?
+        if let target {
+            // Reject a snapshot that expired during the glide or the waits before picking anything up.
+            if destination["snapshot"] != nil { _ = try entry(destination, binding) }
+            dragged = (try? entry(origin))?.el ?? hitAt(from)
+            try checkDrop(target, at: to, byPoint: byPoint, act)
+        }
         try mayGoOn(act, keys: false)
         mouse(.mouseMoved, from)
         mouse(.leftMouseDown, from)
@@ -1365,6 +1396,12 @@ final class Hands {
             }
             await pause(80)
             try mayGoOn(act, keys: false)
+            if let target {
+                // The item is already held. Use the cancellation result so the daemon does not repeat the gesture.
+                do { try checkDrop(target, at: to, byPoint: byPoint, dragged: dragged, act) }
+                catch { throw HErr("interrupted") }
+                try mayGoOn(act, keys: false)
+            }
         } catch {
             mouse(.leftMouseDragged, from)
             mouse(.leftMouseUp, from)

@@ -37,6 +37,7 @@ struct Tests {
                 barTests()
                 barPlaceTests()
             case "dot": dotTests()
+            case "drag": dragTests()
             case "settle": settleTests()
             case "choice": choiceCardShowsTheWholeDestination()
             default: print("Unknown test group."); exit(2)

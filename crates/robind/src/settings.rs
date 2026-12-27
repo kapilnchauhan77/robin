@@ -395,7 +395,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         voice_language: key(&file, "voice_language", None, |v| match v {
             Value::Null => Ok(None),
             Value::String(s) if s == "system" || crate::tongues::Tables::shipped().locale(s).is_some() => Ok(Some(s.clone())),
-            Value::String(_) => Err(Problem::Value),
+            Value::String(s) => crate::tongues::english_locale(s).map(|locale| Some(locale.to_owned())).ok_or(Problem::Value),
             _ => Err(Problem::Type),
         }),
         ambient_help: flag("ambient_help", false),
@@ -848,6 +848,7 @@ pub struct State {
     pub reply_to: Option<i64>,
     pub settings_file: FileState,
     pub settings: Settings,
+    pub english_locales: [&'static str; 2],
     pub hands_planner: HandsPlannerState,
     pub restart_needed: Vec<&'static str>,
     pub lessons_silent: bool,
@@ -1271,6 +1272,7 @@ mod tests {
             settings_file: file("0f1e2d3c4b5a6978"),
             hands_planner: HandsPlanner::start(&read(json!({})), None).state(&settings),
             settings,
+            english_locales: crate::tongues::ENGLISH_LOCALES,
             restart_needed: vec!["connectors"],
             lessons_silent: false,
             ai: AiStates::new(AiStatus::Limit, AiStatus::Ready, &["codex", "claude"], Some(Ai::Claude)),
@@ -1352,5 +1354,17 @@ mod tests {
         assert_eq!((de.value, de.problem), (None, Some(Problem::Value)), "an unchecked language cannot be switched on by editing the file");
         assert_eq!(v(json!("xx-XX")).problem, Some(Problem::Value));
         assert_eq!(v(json!(5)).problem, Some(Problem::Type));
+    }
+
+    #[test]
+    fn explicit_english_settings_are_canonical_and_refuse_other_english_tags() {
+        for (input, canonical) in [(" EN_us ", "en-US"), ("eN-gb", "en-GB")] {
+            let setting = read(json!({"voice_language": input})).voice_language;
+            assert_eq!((setting.value.as_deref(), setting.source, setting.problem), (Some(canonical), Source::File, None));
+        }
+        for input in ["en", "en-CA", "en-GB-extra"] {
+            let setting = read(json!({"voice_language": input})).voice_language;
+            assert_eq!((setting.value, setting.source, setting.problem), (None, Source::Default, Some(Problem::Value)));
+        }
     }
 }

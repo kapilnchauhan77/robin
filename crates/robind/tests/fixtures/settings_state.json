@@ -2,6 +2,7 @@
   "type": "settings_state",
   "v": 1,
   "reply_to": 7,
+  "english_locales": ["en-US", "en-GB"],
   "settings_file": { "state": "ok", "in_use": "file", "rev": "0f1e2d3c4b5a6978" },
   "settings": {
     "brain": { "value": "codex", "source": "file", "problem": null },

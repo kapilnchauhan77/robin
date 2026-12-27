@@ -450,3 +450,74 @@ fn only_a_german_sentence_is_taken_as_german_and_the_other_listeners_skip_it() {
     assert!(e.is_english(&say(Some("en-US"), 1, "Robin, yes", true, 0.0)));
     assert!(e.is_english(&say(None, 1, "Robin, yes", true, 0.0)));
 }
+
+#[test]
+fn explicit_english_requires_the_selected_recogniser_and_a_matching_transcript() {
+    for (selection, other) in [("en-GB", "en-US"), ("en-US", "en-GB")] {
+        for (speech, lang, allowed) in [
+            (Some((selection, selection)), None, true),
+            (Some((selection, selection)), Some("EN"), true),
+            (Some((selection, selection)), Some(selection), true),
+            (Some((selection, selection)), Some(other), false),
+            (Some((selection, selection)), Some("en-AU"), false),
+            (Some((selection, selection)), Some("de-DE"), false),
+            (Some((other, selection)), None, false),
+            (Some((selection, other)), None, false),
+            (Some((other, other)), None, false),
+            (Some(("en", selection)), None, false),
+            (Some(("", selection)), None, false),
+            (None, None, false),
+        ] {
+            let mut e = base();
+            e.on_hello();
+            e.set_voice_language(Some(selection));
+            if let Some((active, wanted)) = speech {
+                e.on_speech(active, wanted);
+            }
+            card(&mut e);
+            let out = at_card(&mut e, lang, "Robin, yes");
+            assert_eq!(hooks(&out).contains(&&H::Approve), allowed, "{selection} {speech:?} {lang:?}");
+            if lang.is_none() {
+                assert_eq!(cards(&out), usize::from(!allowed));
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_english_stamps_survive_equivalent_settings_but_refuse_changes_and_reconnects() {
+    let verdict = |change: fn(&mut Engine)| {
+        let mut e = session("en-GB");
+        card(&mut e);
+        change(&mut e);
+        hooks(&at_card(&mut e, None, "Robin, yes")).contains(&&H::Approve)
+    };
+    assert!(verdict(|e| {
+        e.set_voice_language(Some("EN_gb"));
+        e.on_speech("EN_gb", "en_GB");
+    }));
+    assert!(!verdict(|e| e.set_voice_language(Some("en-US"))));
+    assert!(!verdict(|e| {
+        // No recogniser update arrives while the selection is away.
+        e.set_voice_language(Some("en-US"));
+        e.set_voice_language(Some("en-GB"));
+    }));
+    assert!(!verdict(|e| {
+        e.on_disconnect(1100.0);
+        e.set_voice_language(None);
+        e.set_voice_language(Some("en-GB"));
+        e.on_hello();
+        e.on_speech("en-GB", "en-GB");
+    }));
+
+    let mut e = base();
+    e.on_hello();
+    e.set_voice_language(Some("en-GB"));
+    card(&mut e);
+    e.on_speech("en-GB", "en-GB");
+    assert!(!hooks(&at_card(&mut e, None, "Robin, yes")).contains(&&H::Approve));
+    e.set_hands(2100.0, Mode::Running);
+    e.set_hands(2200.0, Mode::Waiting);
+    let out = e.on_transcript(3000.0, &say(Some("EN_gb"), 2, "Robin, yes", true, 3000.0));
+    assert_eq!(hooks(&out), vec![&H::Approve]);
+}

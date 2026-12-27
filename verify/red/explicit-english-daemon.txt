@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk proxy env RUST_TEST_THREADS=2 rtk bypass cargo test --offline --locked -p robind --test smoke explicit_english_reload_reaches_daemon_approvals
+# defect: crates/robind/src/main.rs:721 edit: Skip engine updates for changed voice selections.
+# exit: 101
+# digest: 2b155ad164c99684
+FAIL  explicit-english-daemon. a planted defect made the check fail at crates/robind/src/main.rs:721: edit: Skip engine updates for changed voice selections. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 12.19s
+     Running tests/smoke.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-english-tags2726/debug/build/robind/0b8dad800a4f37fd/out/smoke-0b8dad800a4f37fd)
+
+running 1 test
+test explicit_english_reload_reaches_daemon_approvals ... FAILED
+
+failures:
+
+---- explicit_english_reload_reaches_daemon_approvals stdout ----
+
+thread 'explicit_english_reload_reaches_daemon_approvals' (150751538) panicked at crates/robind/tests/smoke.rs:261:42:
+the daemon asks for a click
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    explicit_english_reload_reaches_daemon_approvals
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 58 filtered out; finished in 3.51s
+
+error: test failed, to rerun pass `-p robind --test smoke`

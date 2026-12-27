@@ -1177,7 +1177,7 @@ impl Engine {
         }
         // W8: the English readers of a yes (the OK card, a job's question, a notification's "do it") take one only where
         // English is what is selected, wanted, heard and was heard when the card came up.
-        let yes_ok = self.english_yes_ok(t);
+        let yes_ok = t.is_final && self.english_yes_ok(t);
         let norm = normalize(&t.text);
         // A stop, or a no to the OK it waits for, while a task is up.
         let ends_task = |r: &str| matches!(crate::hands::reply(r, self.hands), Some(crate::hands::Hook::Stop | crate::hands::Hook::Deny));

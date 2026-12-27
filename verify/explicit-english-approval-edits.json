@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/tongues.rs",
+    "find": "return if active == wanted && (sentence == \"en\" || sentence == *active) {",
+    "replace": "return if sentence == \"en\" || sentence == *active {",
+    "why": "Allow an English recogniser in fallback to approve an explicit English card."
+  }
+]

@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/settings.rs",
+    "find": "Value::String(s) => crate::tongues::english_locale(s).map(|locale| Some(locale.to_owned())).ok_or(Problem::Value),",
+    "replace": "Value::String(_) => Err(Problem::Value),",
+    "why": "Restore refusal of explicit English in the settings parser."
+  }
+]

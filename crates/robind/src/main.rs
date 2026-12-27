@@ -715,9 +715,12 @@ impl Brains {
     }
 
     /// Puts the settings.json read last into effect: only the keys that changed. `voice` is the app's.
-    fn apply_settings(&mut self, now: f64) -> Vec<Out> {
+    fn apply_settings(&mut self, now: f64, engine: &mut Engine) -> Vec<Out> {
         let new = self.settings.get();
         let old = std::mem::replace(&mut self.applied, new.clone());
+        if old.voice_language.value != new.voice_language.value {
+            engine.set_voice_language(new.voice_language.value.as_deref());
+        }
         if old.model_hands.value != new.model_hands.value { self.spoken_once.remove(&Role::Hands); }
         if old.model_answers.value != new.model_answers.value { self.spoken_once.remove(&Role::Answers); }
         let mut outs = vec![];
@@ -1004,6 +1007,7 @@ impl Brains {
             settings_file: self.settings.state(),
             hands_planner: self.hands_planner.state(&settings),
             settings,
+            english_locales: robind::tongues::ENGLISH_LOCALES,
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
             ai,
@@ -2121,6 +2125,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
     let settings_live = Live::open(&settings::path(home_run), settings::format());
     let applied = settings_live.get();
+    engine.set_voice_language(applied.voice_language.value.as_deref());
     let hands_planner = settings::HandsPlanner::start(&applied, std::env::var_os("ROBIN_HANDS_FORMAT").as_deref());
     // Region "models": the brain and the pools.
     // The warm Codex app-server starts now when a role asks it. Everything but Look, tasks and the drawing asks the
@@ -3314,8 +3319,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         engine.set_instant(b.applied.instant_commands.value);
-        // Voice language (tongues.rs): what settings.json selects, and what the user's words are answered and spoken in.
-        engine.set_voice_language(b.applied.voice_language.value.as_deref());
         b.answer_locale = engine.answer_lang().map(|(_, locale)| locale);
         let line = engine.answer_line();
         b.hands.set_voice_card(engine.card_words(), line.clone());
@@ -3773,7 +3776,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Settings => {
-                        let outs = b.apply_settings(now_ms());
+                        let outs = b.apply_settings(now_ms(), &mut engine);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Provider(msg) => {
@@ -4108,7 +4111,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::SettingsReload { id } => {
                                 let ok = b.reload_files();
-                                let mut outs = b.apply_settings(now);
+                                let mut outs = b.apply_settings(now, &mut engine);
                                 outs.push(settings_audit(now, "reload", ok));
                                 outs.push(b.send_state(now, dg.active.load(std::sync::atomic::Ordering::SeqCst), Some(id)));
                                 outs

@@ -1,0 +1,31 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk proxy env RUST_TEST_THREADS=2 rtk bypass cargo test --offline --locked -p robind --lib -- settings::tests::explicit_english_settings settings::tests::settings_state_is_written_as_the_contract_says
+# defect: crates/robind/src/settings.rs:398 edit: Restore refusal of explicit English in the settings parser.
+# exit: 101
+# digest: 5ff0354df9efdb0b
+FAIL  explicit-english-settings. a planted defect made the check fail at crates/robind/src/settings.rs:398: edit: Restore refusal of explicit English in the settings parser. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1m 02s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-english-tags2726/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 2 tests
+test settings::tests::settings_state_is_written_as_the_contract_says ... ok
+test settings::tests::explicit_english_settings_are_canonical_and_refuse_other_english_tags ... FAILED
+
+failures:
+
+---- settings::tests::explicit_english_settings_are_canonical_and_refuse_other_english_tags stdout ----
+
+thread 'settings::tests::explicit_english_settings_are_canonical_and_refuse_other_english_tags' (150621762) panicked at crates/robind/src/settings.rs:1363:13:
+assertion `left == right` failed
+  left: (None, Default, Some(Value))
+ right: (Some("en-US"), File, None)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    settings::tests::explicit_english_settings_are_canonical_and_refuse_other_english_tags
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1738 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

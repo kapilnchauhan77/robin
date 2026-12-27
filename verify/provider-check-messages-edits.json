@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/opencode.rs",
+    "find": "v[\"data\"].as_array().cloned().ok_or(\"model\")",
+    "replace": "v[\"data\"].as_array().map(|messages| messages.iter().skip(1).cloned().collect()).ok_or(\"model\")",
+    "why": "Drop the first message from each session snapshot, which can discard the current turn's answer."
+  }
+]

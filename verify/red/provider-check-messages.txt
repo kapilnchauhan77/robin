@@ -1,0 +1,30 @@
+# Recorded from an exact-line 100x mutation. Local build paths are redacted.
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib opencode::tests::an_older_answer_is_never_the_answer_to_the_question_that_was_asked
+# defect: crates/robind/src/opencode.rs:412 edit: Drop the first message from each session snapshot, which can discard the current turn's answer.
+# exit: 101
+FAIL  provider-check-messages. a planted defect made the check fail at crates/robind/src/opencode.rs:412: edit: Drop the first message from each session snapshot, which can discard the current turn's answer. (exit 101)
+Compiling robind v0.1.0 (<verification copy>)
+    Finished `test` profile [unoptimized] target(s) in 52.52s
+     Running unittests src/lib.rs ($CARGO_TARGET_DIR/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 1 test
+robind: provider opencode turn failed (model)
+test opencode::tests::an_older_answer_is_never_the_answer_to_the_question_that_was_asked ... FAILED
+
+failures:
+
+---- opencode::tests::an_older_answer_is_never_the_answer_to_the_question_that_was_asked stdout ----
+
+thread 'opencode::tests::an_older_answer_is_never_the_answer_to_the_question_that_was_asked' (144491026) panicked at crates/robind/src/opencode.rs:974:9:
+assertion `left == right` failed
+  left: Err("opencode_model")
+ right: Ok("reply 1")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    opencode::tests::an_older_answer_is_never_the_answer_to_the_question_that_was_asked
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1702 filtered out; finished in 0.37s
+
+error: test failed, to rerun pass `-p robind --lib`

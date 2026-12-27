@@ -308,6 +308,7 @@ fn code(what: &str) -> String {
 }
 
 impl Backend for OpenCodeBackend {
+    #[expect(clippy::misnamed_getters, reason = "Backend::name returns the stable provider ID")]
     fn name(&self) -> &'static str {
         OPENCODE.id
     }
@@ -408,7 +409,7 @@ impl Conv {
     async fn messages(&self, server: &Server, session: &str) -> Result<Vec<Value>, &'static str> {
         let raw = server.ok(&format!("/api/session/{session}/message"), None, &QUICK, 8 << 20).await?;
         let v: Value = serde_json::from_slice(&raw).map_err(|_| "model")?;
-        Ok(v["data"].as_array().cloned().ok_or("model")?)
+        v["data"].as_array().cloned().ok_or("model")
     }
 
     async fn interrupt_now(&mut self) -> bool {

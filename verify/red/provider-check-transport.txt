@@ -1,0 +1,49 @@
+# Recorded from an exact-line 100x mutation. Local build paths are redacted.
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- http::tests::chunked_bodies_decode http::tests::a_server_sent_stream http::tests::lines_of_json http_model::tests::the_model_list_and_the_connection_test http_model::tests::a_stream_that_is_cut providers::tests::every_provider_has_one_row http_model::warm_tests
+# defect: crates/robind/src/http_model.rs:608 edit: Report nanoseconds in the provider probe's first_ms field.
+# exit: 101
+FAIL  provider-check-transport. a planted defect made the check fail at crates/robind/src/http_model.rs:608: edit: Report nanoseconds in the provider probe's first_ms field. (exit 101)
+Compiling robind v0.1.0 (<verification copy>)
+    Finished `test` profile [unoptimized] target(s) in 1m 36s
+     Running unittests src/lib.rs ($CARGO_TARGET_DIR/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 18 tests
+test http::tests::chunked_bodies_decode_the_same_in_every_byte_split ... ok
+test http::tests::lines_of_json_read_the_same_in_every_byte_split ... ok
+robind: provider custom stream ended without its end mark
+test http_model::tests::the_model_list_and_the_connection_test_reach_the_provider_and_answer_with_codes ... FAILED
+robind: provider custom-openai stream ended without its end mark
+test http_model::warm_tests::a_connection_made_for_one_provider_is_not_given_to_another ... ok
+test http::tests::a_server_sent_stream_reads_the_same_in_every_byte_split_and_line_ending ... ok
+robind: provider custom-openai stream ended without its end mark
+robind: provider ollama stream ended without its end mark
+test http_model::tests::a_stream_that_is_cut_or_fails_inside_a_200_or_hits_its_limit_is_an_error ... ok
+test http_model::warm_tests::a_changed_address_or_lost_consent_closes_the_connection_and_the_request_goes_nowhere_else ... ok
+test http_model::warm_tests::a_request_does_not_wait_for_a_connection_still_being_made ... ok
+test http_model::warm_tests::a_connection_nobody_used_is_closed_when_it_is_old ... ok
+test http_model::warm_tests::direct_calls_and_an_aged_or_foreign_connection_dial_for_themselves ... ok
+test http_model::warm_tests::a_failed_attempt_leaves_nothing_and_costs_the_request_nothing ... ok
+test http_model::warm_tests::nothing_connects_without_a_wake_word ... ok
+robind: brain custom-openai unavailable (custom), using custom
+test http_model::warm_tests::removing_a_fallback_closes_its_wake_connection_without_a_request ... ok
+test http_model::warm_tests::a_dead_connection_or_one_that_spoke_first_is_not_used ... ok
+test providers::tests::every_provider_has_one_row_a_known_wire_and_is_untested ... ok
+test http_model::warm_tests::the_first_request_after_the_wake_word_uses_the_connection_made_at_the_wake_word ... ok
+test http_model::warm_tests::a_wake_word_makes_no_connection_the_next_request_would_not_be_allowed ... ok
+test http_model::warm_tests::one_connection_for_any_number_of_wake_words_and_pools ... ok
+
+failures:
+
+---- http_model::tests::the_model_list_and_the_connection_test_reach_the_provider_and_answer_with_codes stdout ----
+
+thread 'http_model::tests::the_model_list_and_the_connection_test_reach_the_provider_and_answer_with_codes' (144483507) panicked at crates/robind/src/http_model.rs:1799:9:
+assertion failed: first_ms < 5000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    http_model::tests::the_model_list_and_the_connection_test_reach_the_provider_and_answer_with_codes
+
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 1685 filtered out; finished in 0.66s
+
+error: test failed, to rerun pass `-p robind --lib`

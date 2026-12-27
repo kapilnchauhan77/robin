@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/http_model.rs",
+    "find": "r.map(|_| first.unwrap_or(t0.elapsed()).as_millis() as u64)",
+    "replace": "r.map(|_| first.unwrap_or(t0.elapsed()).as_nanos() as u64)",
+    "why": "Report nanoseconds in the provider probe's first_ms field."
+  }
+]

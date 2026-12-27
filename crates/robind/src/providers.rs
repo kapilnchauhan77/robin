@@ -68,6 +68,7 @@ pub const CONTEXT_UNKNOWN: u32 = 16_000;
 /// Ollama is asked for this much, and keeps the model for 30 minutes.
 pub const OLLAMA_CONTEXT: u32 = 16_384;
 
+#[expect(clippy::too_many_arguments, reason = "Provider rows list every field except tested, which defaults to false")]
 const fn row(id: &'static str, name: &'static str, wire: Wire, base: Option<&'static str>, key: KeyHeader, model: &'static str, sees: Sees, context: u32) -> Row {
     Row { id, name, wire, base, key, model, sees, context, tested: false }
 }
@@ -803,7 +804,7 @@ mod tests {
         for r in &TABLE {
             assert!(table(r.id).is_some_and(|t| t.id == r.id));
             assert!(!r.tested, "{} was never run with a real key", r.id);
-            assert!(r.base.map_or(true, |b| b.starts_with("https://") || crate::settings::OWN_ADDRESS.contains(&r.id)), "{} sends over plain http", r.id);
+            assert!(r.base.is_none_or(|b| b.starts_with("https://") || crate::settings::OWN_ADDRESS.contains(&r.id)), "{} sends over plain http", r.id);
         }
         assert!(table("claude").is_none() && table("codex").is_none(), "the signed-in AIs are not keyed providers");
         for own in crate::settings::OWN_ADDRESS {

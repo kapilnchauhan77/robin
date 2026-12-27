@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/safety.rs",
+    "find": "label_risky(t.label) && !dismisses_removal(t, window) || posts_reply(t)",
+    "replace": "label_risky(t.label) || posts_reply(t)",
+    "why": "The quit interpretation blocks an explicit Hindi removal refusal"
+  }
+]

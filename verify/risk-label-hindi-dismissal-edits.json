@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/safety.rs",
+    "find": "if t.role != \"AXButton\" || !t.refusal || t.cut_off || !ambiguous_close(t.label) {",
+    "replace": "if t.role != \"AXButton\" || !t.refusal || !ambiguous_close(t.label) {",
+    "why": "The quit check treats clipped dialog context as a confirmed dismissal"
+  },
+  {
+    "file": "crates/robind/src/safety.rs",
+    "find": "!PASSIVE_ROLES.contains(&t.role) && quits(t.label, apps) && !dismisses_removal(&t, window),",
+    "replace": "!PASSIVE_ROLES.contains(&t.role) && quits(t.label, apps),",
+    "why": "The app-quit check overrides a confirmed dismissal"
+  }
+]

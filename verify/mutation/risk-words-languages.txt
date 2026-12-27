@@ -1,11 +1,11 @@
-$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes
+$ bash -o pipefail -c 'SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes 2>&1 | tee "${ROBIN_RISK_TEST_LOG:-/dev/null}"'
 mutate risk-words-languages
-files crates/robind/src/safety.rs, crates/robind/src/risk_words.rs
-planted 10 edits from the list you wrote.
-killed    10. The check failed on a planted defect.
+files crates/robind/src/safety.rs
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     10 of 10 caught of the defects that ran, 100%.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,13 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/safety.rs:330  edit: Close beside unsaved changes counts as a refusal. exit 101
-  killed    crates/robind/src/safety.rs:362  edit: No to a question about saving goes through. exit 101
-  killed    crates/robind/src/safety.rs:375  edit: a row beside a mail that asks something needs the OK. exit 101
-  killed    crates/robind/src/safety.rs:593  edit: a letter in a browser with an unknown focus goes through. exit 101
-  killed    crates/robind/src/safety.rs:178  edit: Decline asks. exit 101
-  killed    crates/robind/src/safety.rs:161  edit: Leave beside the browser's question goes through. exit 101
-  killed    crates/robind/src/safety.rs:265  edit: Bid $50 goes through. exit 101
-  killed    crates/robind/src/risk_words.rs:418  edit: an article inside a phrase hides it. exit 101
-  killed    crates/robind/src/risk_words.rs:487  edit: calling off a sending asks. exit 101
-  killed    crates/robind/src/risk_words.rs:520  edit: work that is not kept is no risk. exit 101
+  killed    crates/robind/src/safety.rs:458  edit: The quit interpretation blocks an explicit Hindi removal refusal. exit 101

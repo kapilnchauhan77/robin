@@ -3,7 +3,7 @@
 //! The daemon decides what needs the user's OK from the target element's label and role, the window title and
 //! where each text argument came from. The model's word never counts.
 use crate::apps::normalize;
-use crate::risk_words::{agrees, as_seen, declines, letters, loses, nameless, names, negates, plain, quits, said, saves, saves_work, shuts, Said};
+use crate::risk_words::{agrees, ambiguous_close, as_seen, declines, letters, loses, nameless, names, negates, plain, quits, removal_question, said, saves, saves_work, shuts, Said};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -433,6 +433,21 @@ fn posts_reply(t: &Target) -> bool {
     t.draft && (risk_text(t.label) == "forward" || risk_text(t.label).split_whitespace().any(|w| w == "reply") || said(t.label, false) == Some(Said::Reply))
 }
 
+/// An ambiguous Close button can dismiss a fully read removal dialog.
+fn dismisses_removal(t: &Target, window: &str) -> bool {
+    if t.role != "AXButton" || !t.refusal || t.cut_off || !ambiguous_close(t.label) {
+        return false;
+    }
+    let question = if t.near.is_empty() || t.near == window {
+        window
+    } else if !title_asks(window) && !asks(window) {
+        t.near
+    } else {
+        return false;
+    };
+    removal_question(question) && refuses(t.label, question) && !ends(question, true) && !offers_to_save(question)
+}
+
 /// Pressing this element sends, pays, deletes or confirms one of those.
 pub fn consequential(t: &Target, window: &str) -> bool {
     if PASSIVE_ROLES.contains(&t.role) {
@@ -440,7 +455,7 @@ pub fn consequential(t: &Target, window: &str) -> bool {
     }
     // A sheet or alert often has no title: then nothing says what its OK confirms. In another language it always asks:
     // the text beside it is read for the words of `risk_words` only.
-    label_risky(t.label) || posts_reply(t) || confirm_label(t.label) && (said(t.label, false).is_some() || window.trim().is_empty()) || answers(t, window).is_some() || unread(t, window)
+    label_risky(t.label) && !dismisses_removal(t, window) || posts_reply(t) || confirm_label(t.label) && (said(t.label, false).is_some() || window.trim().is_empty()) || answers(t, window).is_some() || unread(t, window)
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
@@ -456,7 +471,7 @@ pub fn press_says<'a>(t: &Target<'a>, window: &'a str) -> Option<(&'static str, 
         return None;
     }
     let asked = || answers(t, window).and_then(|from| Some((class_of(from, true)?, Some(from))));
-    if label_risky(t.label) {
+    if label_risky(t.label) && !dismisses_removal(t, window) {
         // "Esci" is "Sign out" and "Leave": beside lost work it deletes.
         return class_of(t.label, false).map(|class| (class, None)).or_else(asked);
     }
@@ -579,7 +594,7 @@ fn paste_label(label: &str) -> bool {
 /// says so only beside the name ("Stop Mail" in Dutch).
 pub fn quits_app(c: &Check, apps: &[&str]) -> bool {
     match *c {
-        Check::Press { target: Some(t), .. } => !PASSIVE_ROLES.contains(&t.role) && quits(t.label, apps),
+        Check::Press { target: Some(t), window } => !PASSIVE_ROLES.contains(&t.role) && quits(t.label, apps) && !dismisses_removal(&t, window),
         Check::Key { keys, focused: Some(t), window, .. } if split_keys(keys).1 == "space" => quits_app(&Check::Press { target: Some(t), window }, apps),
         _ => false,
     }

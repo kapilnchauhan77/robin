@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib hindi_leave_only_dismisses_a_clear_deletion_question
+# defect: crates/robind/src/safety.rs:438 edit: The quit check treats clipped dialog context as a confirmed dismissal
+# exit: 101
+# digest: fb2ec2d1a0fbf471
+FAIL  risk-label-hindi-dismissal. a planted defect made the check fail at crates/robind/src/safety.rs:438: edit: The quit check treats clipped dialog context as a confirmed dismissal (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 49.52s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-risk-start26/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 1 test
+test risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question ... FAILED
+
+failures:
+
+---- risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question stdout ----
+
+thread 'risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question' (144308858) panicked at crates/robind/src/risk_words.rs:585:9:
+assertion failed: crate::safety::quits_app(&check(clipped, question), &["फ़ोटो"])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1702 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

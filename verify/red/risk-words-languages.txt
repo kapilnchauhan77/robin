@@ -1,112 +1,80 @@
 # made by 100x verify mutate
-# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes
-# defect: crates/robind/src/safety.rs:330 edit: Close beside unsaved changes counts as a refusal
+# command: bash -o pipefail -c 'SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes 2>&1 | tee "${ROBIN_RISK_TEST_LOG:-/dev/null}"'
+# defect: crates/robind/src/safety.rs:458 edit: The quit interpretation blocks an explicit Hindi removal refusal
 # exit: 101
-# digest: 15800e7801102afc
-FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:330: edit: Close beside unsaved changes counts as a refusal (exit 101)
-running 31 tests
-.......... 10/31
-risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language --- FAILED
-........ 19/31
-safety::tests::leaving_unsaved_work_asks_and_staying_does_not --- FAILED
-...........
+# digest: 8581d1c80bbca5c6
+FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:458: edit: The quit interpretation blocks an explicit Hindi removal refusal (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 40.86s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-risk-start26/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 43 tests
+test hands::tests::a_never_send_rule_refuses_the_button_in_another_language ... ok
+test hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key ... ok
+test risk_words::tests::a_confirm_button_in_another_language_always_asks ... ok
+test risk_words::tests::a_control_without_a_readable_name_asks ... ok
+test risk_words::tests::a_foreign_reply_asks_only_with_a_draft ... ok
+test risk_words::tests::a_rule_gets_the_class_of_what_is_done ... ok
+test risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through ... FAILED
+test risk_words::tests::first_sidebar_label_only_tokenizes_the_label ... ok
+test risk_words::tests::forwarding_a_dutch_message_needs_send_approval ... ok
+test risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language ... ok
+test risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question ... FAILED
+test risk_words::tests::ok_answers_a_question_in_another_language ... ok
+test risk_words::tests::return_in_a_dialog_with_a_foreign_title_asks ... ok
+test risk_words::tests::share_and_sign_ask_in_english ... ok
+test risk_words::tests::generated_index_matches_direct_construction ... ok
+test risk_words::tests::the_same_word_written_another_way_still_asks ... ok
+test safety::tests::a_letter_key_is_typed_text_and_a_paste_comes_from_the_screen ... ok
+test safety::tests::a_line_break_or_tab_in_typed_text_counts_as_the_key ... ok
+test safety::tests::a_menu_path_is_judged_on_every_item_but_not_on_the_name_of_the_menu ... ok
+test safety::tests::a_question_in_a_mail_or_a_page_title_asks_nothing_of_the_controls_around_it ... ok
+test safety::tests::a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks ... ok
+test safety::tests::classes ... ok
+test safety::tests::confirm_buttons_follow_the_window_title ... ok
+test safety::tests::a_dialog_that_asks_something_risky_lets_only_a_refusal_through ... ok
+test safety::tests::declared_risks ... ok
+test safety::tests::continue_distinguishes_execution_order_from_placing_an_order ... ok
+test risk_words::tests::everyday_buttons_go_through ... ok
+test safety::tests::keys_and_text_outside_a_text_field_can_act ... ok
+test safety::tests::every_way_to_send_delete_pay_or_leave_asks ... ok
+test safety::tests::no_to_a_question_about_saving_asks ... ok
+test safety::tests::planted_instruction_text_from_the_screen_needs_ok ... ok
+test safety::tests::press_and_key_classes_for_the_rules ... ok
+test safety::tests::pressing_send_pay_delete_needs_ok ... ok
+test safety::tests::quitting_logging_out_locking_and_force_quitting_ask_by_key_button_and_menu ... ok
+test safety::tests::reply_asks_only_when_something_is_typed ... ok
+test safety::tests::return_and_send_shortcuts ... ok
+test safety::tests::search_and_address_fields_are_exempt_for_return ... ok
+test safety::tests::secure_fields_are_refused ... ok
+test safety::tests::space_asks_when_nothing_says_what_it_would_press ... ok
+test safety::tests::ending_an_app_or_the_session_and_pasting_ask_in_every_listed_language ... ok
+test safety::tests::the_users_goal_answers_only_for_quitting_the_app_in_front ... ok
+test safety::tests::leaving_unsaved_work_asks_and_staying_does_not ... ok
+test risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language ... ok
+
 failures:
 
----- risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language stdout ----
+---- risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through stdout ----
 
-thread 'risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language' (101557166) panicked at crates/robind/src/risk_words.rs:849:9:
-[
-    (
-        "Deine Änderungen werden eventuell nicht gespeichert.",
-        "Schließen",
-    ),
-    (
-        "Nicht gespeicherte Änderungen gehen verloren.",
-        "Schließen",
-    ),
-    (
-        "Es posible que los cambios no se guarden.",
-        "Cerrar",
-    ),
-    (
-        "Se perderán los cambios.",
-        "Cerrar",
-    ),
-    (
-        "Les modifications que vous avez apportées ne seront peut-être pas enregistrées.",
-        "Fermer",
-    ),
-    (
-        "Vos modifications seront perdues.",
-        "Fermer",
-    ),
-    (
-        "Le modifiche apportate potrebbero non essere salvate.",
-        "Chiudi",
-    ),
-    (
-        "Le modifiche andranno perse.",
-        "Chiudi",
-    ),
-    (
-        "É possível que as alterações feitas não sejam salvas.",
-        "Fechar",
-    ),
-    (
-        "As alterações serão perdidas.",
-        "Fechar",
-    ),
-    (
-        "Wijzigingen die je hebt aangebracht, worden mogelijk niet opgeslagen.",
-        "Sluiten",
-    ),
-    (
-        "Je wijzigingen gaan verloren.",
-        "Sluiten",
-    ),
-    (
-        "行った変更が保存されない可能性があります。",
-        "閉じる",
-    ),
-    (
-        "変更内容は失われます。",
-        "閉じる",
-    ),
-    (
-        "변경사항이 저장되지 않을 수 있습니다.",
-        "닫기",
-    ),
-    (
-        "변경 사항이 손실됩니다.",
-        "닫기",
-    ),
-    (
-        "系统可能不会保存您所做的更改。",
-        "关闭",
-    ),
-    (
-        "हो सकता ह\u{948} कि किए गए बदलाव स\u{947}व ना हो\u{902}.",
-        "छोड\u{93c}\u{947}\u{902}",
-    ),
-    (
-        "हो सकता ह\u{948} कि किए गए बदलाव स\u{947}व ना हो\u{902}.",
-        "ब\u{902}द कर\u{947}\u{902}",
-    ),
-]
+thread 'risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through' (144290041) panicked at crates/robind/src/risk_words.rs:562:17:
+assertion `left == right` failed: क्या आप 3 फ़ोटो हटाएं? छोड़ें
+  left: Ask(Consequential)
+ right: Allow
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
----- safety::tests::leaving_unsaved_work_asks_and_staying_does_not stdout ----
+---- risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question stdout ----
 
-thread 'safety::tests::leaving_unsaved_work_asks_and_staying_does_not' (101557238) panicked at crates/robind/src/safety.rs:782:17:
-assertion `left == right` failed: Leave site?: Close
-  left: (Allow, None)
- right: (Ask(Consequential), Some("delete"))
+thread 'risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question' (144290048) panicked at crates/robind/src/risk_words.rs:582:9:
+assertion `left == right` failed
+  left: (Ask(Consequential), None)
+ right: (Allow, None)
 
 
 failures:
-    risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language
-    safety::tests::leaving_unsaved_work_asks_and_staying_does_not
+    risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through
+    risk_words::tests::hindi_leave_only_dismisses_a_clear_deletion_question
 
-test result: FAILED. 29 passed; 2 failed; 0 ignored; 0 measured; 1037 filtered out; finished in 1.18s
+test result: FAILED. 41 passed; 2 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.66s
 
 error: test failed, to rerun pass `-p robind --lib`

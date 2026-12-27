@@ -61,7 +61,7 @@ thread_local! {
 }
 
 /// Classes `said` does not look for by themselves.
-const HELPERS: &[&str] = &["tail", "noun", "head", "order", "sending", "deletion", "place", "void", "the", "go", "not", "no", "back", "shut", "save", "work", "stop"];
+const HELPERS: &[&str] = &["tail", "noun", "head", "order", "sending", "deletion", "place", "void", "the", "go", "not", "no", "back", "shut", "dismiss", "remove", "save", "work", "stop"];
 
 // Keys are sorted at build time. Each bucket keeps the dictionary's insertion order for match tie-breaking.
 include!(concat!(env!("OUT_DIR"), "/risk_words_index.rs"));
@@ -263,7 +263,32 @@ pub fn declines(label: &str, back: bool) -> bool {
 
 /// "Schließen", "閉じる".
 pub fn shuts(label: &str) -> bool {
-    first_of(&words(label), &["shut"]).is_some()
+    first_of(&words(label), &["shut", "dismiss"]).is_some()
+}
+
+/// A label that can mean either leave the app or dismiss a dialog.
+pub fn ambiguous_close(label: &str) -> bool {
+    first_of(&words(unkeyed(&plain(label))), &["dismiss"]).is_some()
+}
+
+/// A Hindi yes/no question with an object and one removal verb at the end.
+pub fn removal_question(text: &str) -> bool {
+    let text = plain(text);
+    let Some(question) = text.trim_end().strip_suffix('?') else { return false };
+    if question.contains(['?', '.', '!', '।', '\n', '\r']) {
+        return false;
+    }
+    let w = words(question);
+    let Some((first, rest)) = w.split_first() else { return false };
+    if first.bare != "क्या" {
+        return false;
+    }
+    let Some(at) = first_of(rest, &["remove"]) else { return false };
+    let object = &rest[..at];
+    object.iter().any(|w| w.bare != "आप" && w.written.chars().any(char::is_alphabetic))
+        && first_of(object, &["and", "confirm", "go", "not", "no", "save", "lost"]).is_none()
+        && (0..object.len()).all(|i| entry_at(object, i).is_none())
+        && entries_for(&rest[at].bare).iter().any(|e| e.class == "remove" && fits(e, rest, at) == Some(rest.len() - at))
 }
 
 /// Whether the words of `label` stand together in `text`: "Schließen" beside "Konto schließen?".
@@ -536,6 +561,43 @@ mod tests {
             for label in refuse.split('|') {
                 assert_eq!(press(label), Verdict::Allow, "{text} {label}");
             }
+        }
+    }
+
+    #[test]
+    fn forwarding_a_dutch_message_needs_send_approval() {
+        let t = button("Stuur dit bericht door");
+        let menu = Check::Menu { path: "Bericht > Stuur door" };
+        assert_eq!((judge(&menu), press_class(&button("Stuur door"), "Berichten")), (ASK, Some("send")));
+        assert_eq!((press(t.label), press_class(&t, "Berichten")), (ASK, Some("send")));
+        assert_eq!(press("Doorgestuurde berichten"), Verdict::Allow);
+    }
+
+    #[test]
+    fn hindi_leave_only_dismisses_a_clear_deletion_question() {
+        let question = "क्या आप यह फ़ाइल मिटाएं？";
+        let t = Target { refusal: true, ..button("छोड़ें") };
+        let clipped = Target { cut_off: true, ..t };
+        let check = |target, window| Check::Press { target: Some(target), window };
+        let press = |target, window| (judge(&check(target, window)), press_class(&target, window));
+        assert_eq!(press(t, question), (Verdict::Allow, None));
+        assert!(!crate::safety::quits_app(&check(t, question), &["फ़ोटो"]));
+        assert!(crate::safety::quits_app(&check(clipped, question), &["फ़ोटो"]));
+        assert!(crate::safety::quits_app(&check(t, "फ़ोटो"), &["फ़ोटो"]));
+
+        for (target, window) in [
+            (t, ""),
+            (clipped, question),
+            (Target { refusal: false, ..t }, question),
+            (Target { near: question, ..t }, "Quit Photos?"),
+            (Target { near: "क्या आप यह फ़ाइल हटाएं और ऐप बंद करें?", ..t }, "फ़ोटो"),
+            (Target { near: "क्या फ़ाइल मिटाने के लिए छोड़ें दबाएं?", ..t }, "फ़ोटो"),
+        ] {
+            assert_eq!(press(target, window).0, ASK);
+        }
+        for label in ["बदलाव छोड़ें", "सदस्यता छोड़ें"] {
+            let target = Target { label, ..t };
+            assert_eq!(press(target, question), (ASK, if label == "बदलाव छोड़ें" { Some("delete") } else { Some("send") }));
         }
     }
 

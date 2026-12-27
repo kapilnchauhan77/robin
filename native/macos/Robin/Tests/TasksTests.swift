@@ -23,6 +23,7 @@ extension Tests {
                 try aFailedWriteKeepsTheText()
                 try modelRowsFollowRobind()
                 try picksKeepOtherSettings()
+                try plannerPreviewFollowsSavedAndActiveChoices()
             } catch { check(false, "the tasks tests could not run: \(error)") }
             fallbackAndSmallRows()
         }
@@ -401,6 +402,74 @@ extension Tests {
         r.model.set(.instantCommands, .bool(false))
         r.model.set(.screenshotWidth, .number(1568))
         check(within { r.settings["instant_commands"] as? Bool == false && r.settings["screenshot_width"] as? Int == 1568 && r.settings["model_drawing"] as? String == "claude/sonnet" }, "a switch and a width are written as they are, beside the rest")
+    }
+
+    static func plannerPreviewFollowsSavedAndActiveChoices() throws {
+        let r = try Rig(settings: ["future_key": 42])
+        defer { try? FileManager.default.removeItem(at: r.dir) }
+        let m = r.model
+        let original = try Data(contentsOf: r.files.settings)
+        let wire = URL(fileURLWithPath: "crates/robind/tests/fixtures/settings_state.json")
+        let newDaemon = try SettingsState.decode(Data(contentsOf: wire))
+        check(newDaemon.handsPlanner?.saved.value == true && newDaemon.handsPlanner?.active == false,
+              "Swift reads the planner state written by the Rust wire fixture")
+        func state(saved: Bool, active: Bool, overridden: Bool = false, reply: Int? = nil) -> [String: Any] {
+            change(healthy()) { message in
+                message["reply_to"] = reply
+                message["hands_planner"] = [
+                    "saved": ["value": saved, "source": "file", "problem": NSNull()] as [String: Any],
+                    "active": active, "overridden": overridden
+                ]
+                message["settings_file"] = ["state": "ok", "in_use": "file",
+                                            "rev": (try? SettingsFile.read(r.files.settings).rev) ?? ""]
+            }
+        }
+        func reloadID() -> Int? { r.sent.last { $0["type"] as? String == "settings_reload" }?["id"] as? Int }
+
+        check(m.plannerPreviewStatus == nil && !m.plannerPreviewEditable, "an older daemon has no preview control")
+        m.set(.plannerPreview, .bool(true))
+        m.receive(state(saved: false, active: false, overridden: true))
+        check(!m.plannerPreviewEditable, "an environment override locks the preview")
+        m.set(.plannerPreview, .bool(true))
+        m.receive(state(saved: false, active: false))
+        m.set(.plannerPreview, .text("true"))
+        m.set(.plannerPreview, .bool(true), bySpeech: true)
+        check(m.plannerPreviewEditable && m.notes[.plannerPreview] == nil && (try? Data(contentsOf: r.files.settings)) == original,
+              "a supported preview accepts only boolean changes made in Settings")
+
+        m.set(.plannerPreview, .bool(true))
+        check(!m.plannerPreviewEditable && m.state?.handsPlanner?.saved.value == false, "the switch shows the confirmed choice during a save")
+        guard within(3, { reloadID() != nil }), let optIn = reloadID() else { return check(false, "the opt-in asks the daemon to reload") }
+        check(r.settings["planner_preview"] as? Bool == true && r.settings["future_key"] as? Int == 42, "the opt-in writes one key")
+        m.receive(state(saved: true, active: false, reply: optIn))
+        check(within { m.notes[.plannerPreview] == .saved } && m.plannerPreviewStatus?.contains("Restart Robin to turn it on.") == true,
+              "after confirmation the saved choice is on and the running preview is off")
+
+        m.disconnected()
+        m.connected()
+        check(!m.plannerPreviewEditable, "the old daemon state cannot authorize a write on a new connection")
+        m.receive(state(saved: true, active: true))
+        check(m.plannerPreviewEditable && m.plannerPreviewStatus?.contains("The preview is on.") == true, "restart activates the saved opt-in")
+
+        let savedBytes = try Data(contentsOf: r.files.settings)
+        let sync = SettingsFile.sync
+        defer { SettingsFile.sync = sync }
+        SettingsFile.sync = { _ in errno = EIO; return -1 }
+        m.set(.plannerPreview, .bool(false))
+        check(within { m.fault(.plannerPreview)?.hasPrefix("Not saved.") == true }, "a failed opt-out reports the failure")
+        check((try? Data(contentsOf: r.files.settings)) == savedBytes && reloadID() == optIn &&
+              m.state?.handsPlanner?.saved.value == true && m.state?.handsPlanner?.active == true,
+              "a failed save keeps both the saved choice and the running preview")
+        SettingsFile.sync = sync
+        m.tryAgain(.plannerPreview)
+        guard within(3, { reloadID() != optIn }), let optOut = reloadID() else { return check(false, "retry saves the opt-out") }
+        m.receive(state(saved: false, active: true, reply: optOut))
+        check(within { m.notes[.plannerPreview] == .saved } && r.settings["planner_preview"] as? Bool == false &&
+              m.plannerPreviewStatus?.contains("Restart Robin to turn it off.") == true, "the opt-out saves without interrupting the running preview")
+        m.connected()
+        m.receive(state(saved: false, active: false))
+        check(m.plannerPreviewStatus?.contains("The preview is off.") == true && m.plannerPreviewEditable,
+              "restart applies the saved opt-out")
     }
 
     private static func fallbackAndSmallRows() {

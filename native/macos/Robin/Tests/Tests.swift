@@ -30,6 +30,9 @@ struct Tests {
             case "tasks":
                 appNames()
                 tasksTests()
+            case "planner":
+                do { try plannerPreviewFollowsSavedAndActiveChoices() }
+                catch { check(false, "the planner preview fixture could not run") }
             case "mark": markReturnTests()
             case "panelshots": panelSnapshotTests()
             case "panel-snapshot": PanelSnapshot.command(ProcessInfo.processInfo.environment["ROBIN_PANEL_SNAPSHOT_DIR"] ?? "")

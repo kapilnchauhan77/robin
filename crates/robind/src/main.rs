@@ -283,6 +283,7 @@ struct Brains {
     look: Look,
     pool: Pool,
     hands: Hands,
+    hands_planner: settings::HandsPlanner,
     fast: Pool,
     strong: Option<Pool>,
     strong_model: String,
@@ -620,7 +621,7 @@ impl Brains {
             // Its own effort for the model of hard tasks, as `spawn_jobs` asks for.
             Role::Hands => {
                 let strong = first_model(&o.strong);
-                (self.fast.once(o.first, now), Pool::with_options(self.hands_brain.with_chain(o.strong), &strong, hands::system(Format::from_env()), 0, now, "medium", hands::WARM))
+                (self.fast.once(o.first, now), Pool::with_options(self.hands_brain.with_chain(o.strong), &strong, hands::system(self.hands.format()), 0, now, "medium", hands::WARM))
             }
             _ => (self.pool.once(o.first, now), self.pool.once(o.strong, now)),
         });
@@ -1001,6 +1002,7 @@ impl Brains {
             v: 1,
             reply_to,
             settings_file: self.settings.state(),
+            hands_planner: self.hands_planner.state(&settings),
             settings,
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
@@ -2119,6 +2121,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
     let settings_live = Live::open(&settings::path(home_run), settings::format());
     let applied = settings_live.get();
+    let hands_planner = settings::HandsPlanner::start(&applied, std::env::var_os("ROBIN_HANDS_FORMAT").as_deref());
     // Region "models": the brain and the pools.
     // The warm Codex app-server starts now when a role asks it. Everything but Look, tasks and the drawing asks the
     // installed brain.
@@ -2138,9 +2141,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let strong_model = first_model(&chains.strong);
     // Warmed on the first wake word, like Look's.
     let hands_brain = ais.brain(chains.strong.clone());
-    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::system(Format::from_env()), hands::spares(Format::from_env()), now_ms(), "low", hands::WARM);
+    let format = hands_planner.format;
+    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::system(format), hands::spares(format), now_ms(), "low", hands::WARM);
     let mut hands = Hands::new(AppIndex::scan(default_roots()));
-    hands.set_format(Format::from_env());
+    hands.set_format(format);
     hands_settings(&mut hands, &applied);
     hands.apps().read_names_ahead();
     match fast.active() {
@@ -2248,7 +2252,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
     hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, retry: None, spoken_once: Default::default(), choices_dirty: true, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, hands_planner, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, retry: None, spoken_once: Default::default(), choices_dirty: true, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![], kept: Default::default(),
         notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,

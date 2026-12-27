@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/settings.rs",
+    "find": "None if settings.planner_preview.value => HandsFormat::Lines,",
+    "replace": "None if settings.planner_preview.value => HandsFormat::Json,",
+    "why": "Ignore a valid saved opt-in on daemon startup"
+  }
+]

@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/SettingsModel.swift",
+    "find": "guard let planner = state?.handsPlanner, !planner.overridden, fresh, live, files != nil else { return false }",
+    "replace": "guard state?.handsPlanner != nil, fresh, live, files != nil else { return false }",
+    "why": "Allow the preview switch to write despite the environment override"
+  }
+]

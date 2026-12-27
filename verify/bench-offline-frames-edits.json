@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/bin/hands-bench.rs",
+    "find": "if flags.iter().any(|arg| matches!(arg.split('=').next(), Some(\"--frames\" | \"--offline\"))) {",
+    "replace": "if flags.first().is_none_or(|arg| arg != \"-p\") && flags.iter().any(|arg| matches!(arg.split('=').next(), Some(\"--frames\" | \"--offline\"))) {",
+    "why": "Let an offline flag combination fall through to provider pass-through."
+  },
+  {
+    "file": "crates/robind/src/bin/hands_bench_frames/mod.rs",
+    "find": "prior = Some(screen);",
+    "replace": "prior = prior.or(Some(screen));",
+    "why": "Keep comparing against the first screen after a new window has supplied a full list."
+  }
+]

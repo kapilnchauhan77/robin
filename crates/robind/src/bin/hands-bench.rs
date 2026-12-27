@@ -25,6 +25,9 @@
 //! `hands-bench --world C1 --goal 1` is the made-up app for another runner: one JSON request per line on stdin
 //! (`{"do":"look","picture":true}`, `{"do":"act","action":{…}}`, `{"do":"ask","text":"…"}`), one answer per line.
 //!
+//! `hands-bench --frames --offline` prints listing body bytes and display and window pixel areas for seven synthetic Mail looks.
+//! This mode takes no other arguments and starts no provider, drawing program or desktop session.
+//!
 //! Token counts: this program is also the `claude` that `Pool` starts. It passes every line through to the real one and
 //! notes the numbers of each result in a side file.
 use robind::brain::{self, Brain, Pool, TurnEv};
@@ -40,6 +43,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod hands_bench_frames;
 
 const REAL: &str = "HANDS_BENCH_CLAUDE";
 const SIDE: &str = "HANDS_BENCH_SIDE";
@@ -665,6 +670,13 @@ fn serve(case: Case, goal: usize, draw: &mut Draw) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let flags = &args[1..];
+    if flags.iter().any(|arg| matches!(arg.split('=').next(), Some("--frames" | "--offline"))) {
+        if flags != ["--frames", "--offline"] && flags != ["--offline", "--frames"] {
+            die(2, "use hands-bench --frames --offline with no other arguments");
+        }
+        return hands_bench_frames::run();
+    }
     if let (Ok(real), Ok(side), Some("-p")) = (std::env::var(REAL), std::env::var(SIDE), args.get(1).map(String::as_str)) {
         pass_through(&real, &side);
     }

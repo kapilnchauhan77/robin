@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q -p robind --test hands_tools -- offline_frames
+# defect: crates/robind/src/bin/hands-bench.rs:674 edit: Let an offline flag combination fall through to provider pass-through.
+# exit: 101
+# digest: fa11bcdca8646add
+FAIL  bench-offline-frames. a planted defect made the check fail at crates/robind/src/bin/hands-bench.rs:674: edit: Let an offline flag combination fall through to provider pass-through. (exit 101)
+running 2 tests
+. 1/2
+offline_frames_rejects_partial_and_mixed_modes_before_dispatch --- FAILED
+
+failures:
+
+---- offline_frames_rejects_partial_and_mixed_modes_before_dispatch stdout ----
+
+thread 'offline_frames_rejects_partial_and_mixed_modes_before_dispatch' (143823564) panicked at crates/robind/tests/hands_tools.rs:599:5:
+the offline command started another process
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    offline_frames_rejects_partial_and_mixed_modes_before_dispatch
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 21 filtered out; finished in 2.42s
+
+error: test failed, to rerun pass `-p robind --test hands_tools`

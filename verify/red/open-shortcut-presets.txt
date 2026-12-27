@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: /bin/bash verify/open-shortcut-presets.sh
+# defect: native/macos/Robin/Sources/SettingsTasks.swift:436 edit: Bypass key validation and registration when applying a preset.
+# exit: 133
+# digest: 8549c7cdf39f8d10
+FAIL  open-shortcut-presets. a planted defect made the check fail at native/macos/Robin/Sources/SettingsTasks.swift:436: edit: Bypass key validation and registration when applying a preset. (exit 133)
+[slot] all 2 slots busy, waiting in line
+Swift/ErrorType.swift:254: Fatal error: Error raised at top level: run.OpenShortcutPresetTests.(unknown context at $102ebc1c8).Failure(id: "selection-registers-and-reloads-once")
+bash: line 12: 64880 Trace/BPT trap: 5       "$out/run" "$@"

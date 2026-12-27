@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass bash scripts/test-swift.sh --planner
+# defect: native/macos/Robin/Sources/SettingsModel.swift:1306 edit: Allow the preview switch to write despite the environment override
+# exit: 1
+# digest: 18d4beb2eaed4254
+FAIL  planner-preview-settings. a planted defect made the check fail at native/macos/Robin/Sources/SettingsModel.swift:1306: edit: Allow the preview switch to write despite the environment override (exit 1)
+FAILED line 432: an environment override locks the preview
+FAILED line 437: a supported preview accepts only boolean changes made in Settings
+2 failed

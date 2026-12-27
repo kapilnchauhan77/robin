@@ -140,10 +140,16 @@ struct SettingsState: Decodable, Equatable, Sendable {
     }
     struct People: Decodable, Equatable, Sendable { var state: String, count: Int }
     struct Activity: Decodable, Equatable, Sendable { var state: String, appSwitches: Int, facts: Int, lessonConcepts: Int }
+    struct HandsPlanner: Decodable, Equatable, Sendable {
+        var saved: Val<Bool>
+        var active: Bool
+        var overridden: Bool
+    }
 
     var replyTo: Int?
     var settingsFile: FileState
     var settings: Values
+    var handsPlanner: HandsPlanner?
     var restartNeeded: [String]
     var lessonsSilent: Bool
     var ai: AI
@@ -563,6 +569,7 @@ enum SettingKey: String, CaseIterable, Sendable {
     case modelHands = "model_hands", modelAnswers = "model_answers", modelDrawing = "model_drawing"
     case modelFallback = "model_fallback", effort, claudePath = "claude_path", codexPath = "codex_path", providers
     case speechPauseMs = "speech_pause_ms", maxSteps = "max_steps", takeOver = "take_over", instantCommands = "instant_commands"
+    case plannerPreview = "planner_preview"
     case screenshots, screenshotWidth = "screenshot_width", pointerSpeed = "pointer_speed", keepDrawings = "keep_drawings"
     case shortcut, talkKey = "talk_key"
     case dotChannel = "dot_channel", dotAddress = "dot_address", dotFrom = "dot_from", dotConfirmed = "dot_confirmed"
@@ -588,6 +595,7 @@ enum SettingKey: String, CaseIterable, Sendable {
         case .maxSteps: .maxSteps
         case .takeOver: .takeOver
         case .instantCommands: .instantCommands
+        case .plannerPreview: .plannerPreview
         case .screenshots: .screenshots
         case .screenshotWidth: .screenshotWidth
         case .pointerSpeed: .pointerSpeed
@@ -605,6 +613,7 @@ enum RowID: String, CaseIterable, Sendable {
     case modelHands, modelAnswers, modelDrawing, modelFallback, effort, claudePath, codexPath, providers
     case speechPause, maxSteps, takeOver, instantCommands, screenshots, screenshotWidth, pointerSpeed, keepDrawings, shortcut, talkKey, dot
     case appNotes
+    case plannerPreview
 }
 
 enum Note: Equatable, Sendable {
@@ -1189,7 +1198,7 @@ final class SettingsModel: ObservableObject {
         for (a, why) in signInProblem where s.state(of: a) == .ready || (why == SettingsModel.signInBusy && s.signingIn == nil) {
             signInProblem[a] = nil
         }
-        if s != state { state = s }
+        if s != state || (first && s.handsPlanner != nil) { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         settle(s)
         // me.md was changed outside while nothing here waits to be saved. One that robind can't read keeps its old `rev`.
@@ -1293,6 +1302,26 @@ final class SettingsModel: ObservableObject {
 
     // MARK: settings.json
 
+    var plannerPreviewEditable: Bool {
+        guard let planner = state?.handsPlanner, !planner.overridden, fresh, live, files != nil else { return false }
+        if case .saving = notes[.plannerPreview] { return false }
+        return true
+    }
+
+    var plannerPreviewStatus: String? {
+        guard let state, let planner = state.handsPlanner else { return nil }
+        let active = planner.active ? "on" : "off"
+        let saved = planner.saved.value ? "on" : "off"
+        if !fresh { return "The preview was \(active) when Robin last reported its status." }
+        if planner.overridden { return "An environment override keeps the preview \(active). Your saved choice is \(saved)." }
+        if state.settingsFile.broken { return "The preview is \(active). Robin can't read settings.json." }
+        if planner.saved.problem != nil { return "The preview is \(active). Robin can't use the saved value." }
+        if planner.saved.value != planner.active {
+            return "The preview is \(active) now. Restart Robin to turn it \(saved)."
+        }
+        return "The preview is \(active). Changes apply after you restart Robin."
+    }
+
     func value(_ k: SettingKey) -> SettingValue {
         pending[k] ?? state?.value(k) ?? k.standard
     }
@@ -1320,6 +1349,9 @@ final class SettingsModel: ObservableObject {
     }
 
     func set(_ k: SettingKey, _ v: SettingValue, bySpeech: Bool = false) {
+        if k == .plannerPreview {
+            guard !bySpeech, plannerPreviewEditable, case .bool = v else { return }
+        }
         guard files != nil, bySpeech || v != value(k) || notes[k.row] != nil else { return }
         if bySpeech { spoken.insert(k) } else { spoken.remove(k) }
         pending[k] = v
@@ -1376,8 +1408,9 @@ final class SettingsModel: ObservableObject {
             for k in written where waiting[k] == nil {
                 if k == .brain { finishSwitch(confirmed: ok); continue }
                 spoken.remove(k)
-                if ok { pending[k] = nil }
-                end(k.row, ok ? .saved : .unconfirmed)
+                let confirmed = ok && (k != .plannerPreview || holds(k.row))
+                if confirmed { pending[k] = nil }
+                end(k.row, confirmed ? .saved : .unconfirmed)
             }
             valuesChanged()
         }
@@ -2250,7 +2283,7 @@ extension SettingKey {
         case .speakAnswers, .rememberPeople: .bool(true)
         case .ambientHelp, .notificationSummaries: .bool(false)
         case .modelHands, .modelAnswers, .modelDrawing, .claudePath, .codexPath, .dotAddress, .dotFrom, .dotConfirmed: .null
-        case .modelFallback, .keepDrawings: .bool(false)
+        case .modelFallback, .keepDrawings, .plannerPreview: .bool(false)
         case .instantCommands: .bool(true)
         case .effort, .screenshots: .text("auto")
         case .providers: .object([:])
@@ -2278,6 +2311,7 @@ extension SettingsState {
         case .modelHands: pick(models?.hands)
         case .modelAnswers: pick(models?.answers)
         case .modelDrawing: pick(models?.drawing)
+        case .plannerPreview: .bool(handsPlanner?.saved.value ?? false)
         default: settings.newer[k]?.value ?? k.standard
         }
     }

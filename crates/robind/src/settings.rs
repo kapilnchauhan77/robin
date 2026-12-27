@@ -4,11 +4,13 @@
 //! names, state codes and counts only.
 use crate::apps::AppIndex;
 use crate::brain::codex_selected;
+use crate::hands::Format as HandsFormat;
 use crate::mcp::ServerRun;
 use crate::rules::{FileState, FileStatus, Format, Me, Quiet, Rule, Rules, ME_CAP_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: u64 = 64 * 1024;
@@ -99,6 +101,9 @@ pub struct Settings {
     pub max_steps: Val<u32>,
     pub take_over: Val<TakeOver>,
     pub instant_commands: Val<bool>,
+    /// Saved for the next daemon start, reported separately from the running format.
+    #[serde(skip)]
+    pub planner_preview: Val<bool>,
     pub screenshots: Val<Screenshots>,
     pub screenshot_width: Val<u32>,
     /// The app's: how fast the pointer moves to a click.
@@ -410,6 +415,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         max_steps: number("max_steps", 40, |n| (5..=200).contains(&n)),
         take_over: key(&file, "take_over", TakeOver::Wait, word),
         instant_commands: flag("instant_commands", true),
+        planner_preview: flag("planner_preview", false),
         screenshots: key(&file, "screenshots", Screenshots::Auto, word),
         screenshot_width: number("screenshot_width", 1280, |n| [1024, 1280, 1568].contains(&n)),
         pointer_speed: key(&file, "pointer_speed", PointerSpeed::Instant, word),
@@ -803,6 +809,38 @@ pub struct ProviderState {
     pub tested: bool,
 }
 
+/// The planner format chosen at daemon startup.
+pub struct HandsPlanner {
+    pub format: HandsFormat,
+    overridden: bool,
+}
+
+impl HandsPlanner {
+    pub fn start(settings: &Settings, override_value: Option<&OsStr>) -> Self {
+        let format = match override_value {
+            Some(value) => HandsFormat::from_word(value.to_str()),
+            None if settings.planner_preview.value => HandsFormat::Lines,
+            None => HandsFormat::default(),
+        };
+        Self { format, overridden: override_value.is_some() }
+    }
+
+    pub fn state(&self, settings: &Settings) -> HandsPlannerState {
+        HandsPlannerState {
+            saved: settings.planner_preview.clone(),
+            active: self.format == HandsFormat::Lines,
+            overridden: self.overridden,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandsPlannerState {
+    pub saved: Val<bool>,
+    pub active: bool,
+    pub overridden: bool,
+}
+
 /// The body of `settings_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct State {
@@ -810,6 +848,7 @@ pub struct State {
     pub reply_to: Option<i64>,
     pub settings_file: FileState,
     pub settings: Settings,
+    pub hands_planner: HandsPlannerState,
     pub restart_needed: Vec<&'static str>,
     pub lessons_silent: bool,
     pub ai: AiStates,
@@ -883,6 +922,62 @@ mod tests {
 
     fn read(v: Value) -> Settings {
         parse(&v.to_string(), &no_env).unwrap()
+    }
+
+    #[test]
+    fn hands_planner_override_wins_and_invalid_saved_values_use_json() {
+        let off = read(json!({}));
+        let on = read(json!({"planner_preview": true}));
+        assert_eq!(HandsPlanner::start(&off, None).format, HandsFormat::Json);
+        assert_eq!(HandsPlanner::start(&on, None).format, HandsFormat::Lines);
+        for (settings, value, expected) in [
+            (&off, " LiNeS ", HandsFormat::Lines),
+            (&on, "", HandsFormat::Json),
+            (&on, "json", HandsFormat::Json),
+            (&on, "unknown", HandsFormat::Json),
+        ] {
+            let planner = HandsPlanner::start(settings, Some(OsStr::new(value)));
+            assert_eq!(planner.format, expected);
+            let state = planner.state(settings);
+            assert!(state.overridden);
+            assert_eq!(state.saved, settings.planner_preview);
+            assert_eq!(state.active, expected == HandsFormat::Lines);
+        }
+        for value in [json!(null), json!(1), json!("true"), json!([]), json!({})] {
+            let invalid = read(json!({"planner_preview": value}));
+            let planner = HandsPlanner::start(&invalid, None);
+            assert_eq!(planner.format, HandsFormat::Json);
+            assert_eq!(planner.state(&invalid).saved, Val { value: false, source: Source::Default, problem: Some(Problem::Type) });
+        }
+    }
+
+    #[test]
+    fn hands_planner_choice_survives_restart_and_reload_keeps_the_active_format() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let open = || Live::open(&path, Format { parse: |t| parse(t, &no_env), ..format() });
+        let live = open();
+        let started = HandsPlanner::start(&live.get(), None);
+        std::fs::write(&path, br#"{"planner_preview":true}"#).unwrap();
+        assert!(live.reload());
+        let saved = started.state(&live.get());
+        assert!(!saved.active && !saved.overridden);
+        assert_eq!(saved.saved, Val { value: true, source: Source::File, problem: None });
+
+        let live = open();
+        let restarted = HandsPlanner::start(&live.get(), None);
+        assert!(restarted.state(&live.get()).active);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(!live.reload());
+        assert_eq!(live.state().state, FileStatus::NotJson);
+        assert!(restarted.state(&live.get()).saved.value);
+
+        std::fs::write(&path, br#"{"planner_preview":false}"#).unwrap();
+        assert!(live.reload());
+        let disabled = restarted.state(&live.get());
+        assert!(!disabled.saved.value && disabled.active);
+        let reopened = open();
+        assert!(!HandsPlanner::start(&reopened.get(), None).state(&reopened.get()).active);
     }
 
     #[test]
@@ -1169,11 +1264,13 @@ mod tests {
         let rules = Rules::parse("## Never\n- send in `Mail`\n- send money\n## Ask first\n- post on Slack\n## Quiet hours\n- 22:00-07:00\n## Ignore apps\n- Passwords\n- Bankly\n## When\n- when a meeting starts, open the notes doc\n");
         let installed = AppIndex::from_entries(vec![crate::apps::AppEntry::new("/System/Applications/Mail.app".into(), None)]);
         let server = |name: &str, state, tools| Server { name: name.into(), state, tools };
+        let settings = read(json!({"brain": "codex", "ambient_help": "yes", "notification_summaries": true, "speech_pause_ms": 900, "talk_key": "hold", "planner_preview": true, "providers": {"custom": {"base_url": "https://llm.example.com/v1", "model": "org/model"}}}));
         State {
             v: 1,
             reply_to: Some(7),
             settings_file: file("0f1e2d3c4b5a6978"),
-            settings: read(json!({"brain": "codex", "ambient_help": "yes", "notification_summaries": true, "speech_pause_ms": 900, "talk_key": "hold", "providers": {"custom": {"base_url": "https://llm.example.com/v1", "model": "org/model"}}})),
+            hands_planner: HandsPlanner::start(&read(json!({})), None).state(&settings),
+            settings,
             restart_needed: vec!["connectors"],
             lessons_silent: false,
             ai: AiStates::new(AiStatus::Limit, AiStatus::Ready, &["codex", "claude"], Some(Ai::Claude)),

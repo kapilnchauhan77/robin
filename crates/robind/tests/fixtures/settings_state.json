@@ -32,6 +32,11 @@
     "dot_confirmed": { "value": null, "source": "default", "problem": null }
   },
   "restart_needed": ["connectors"],
+  "hands_planner": {
+    "saved": { "value": true, "source": "file", "problem": null },
+    "active": false,
+    "overridden": false
+  },
   "lessons_silent": false,
   "ai": {
     "answering": "claude",

@@ -957,3 +957,11 @@ ts	id	event	commit	hash	note	result
 2026-12-27T10:15:51Z	tab-focus-capture	run	89f34a9	31a89273f96be31b	exit 0, 68.6 s	holds
 2026-12-27T10:18:56Z	tab-focus-capture	mutate	89f34a9	31a89273f96be31b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/tab-focus-capture.txt	killed 1 of 1
 2026-12-27T10:19:09Z	tab-focus-capture	sync	89f34a9	31a89273f96be31b	Reviewed the compatible request checks and the synchronous front identity, alert, permission and exclusion handling. The focused fake-window check passed. Disabling the dispatch at changed line 138 failed before the legacy capture could read the desktop.	holds
+2026-12-27T10:24:47Z	planner-preview-daemon	add	07cb229	d420d63fdbd4089e	Only a valid saved opt-in selects Lines when there is no startup override. An override wins, and reload changes the reported saved choice without changing the active format.	unchecked
+2026-12-27T10:24:48Z	planner-preview-settings	add	07cb229	a2f16274c1ca4f69	Settings hides the preview for old daemons and refuses writes under an override, then saves and reverses opt-in without restarting. A failed save keeps both the file and the active choice.	unchecked
+2026-12-27T10:25:53Z	planner-preview-daemon	run	07cb229	d420d63fdbd4089e	exit 0, 9.5 s	holds
+2026-12-27T10:26:35Z	planner-preview-settings	run	07cb229	a2f16274c1ca4f69	exit 0, 84.8 s	holds
+2026-12-27T10:35:39Z	planner-preview-daemon	mutate	07cb229	d420d63fdbd4089e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-preview-daemon.txt	killed 1 of 1
+2026-12-27T10:35:59Z	planner-preview-daemon	sync	07cb229	d420d63fdbd4089e	Reviewed startup selection, normal and one-off pools, and settings_state. The opt-in mutant failed the format selection and restart assertions with exit 101.	holds
+2026-12-27T10:41:29Z	planner-preview-settings	mutate	07cb229	a2f16274c1ca4f69	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-preview-settings.txt	killed 1 of 1
+2026-12-27T10:41:40Z	planner-preview-settings	sync	07cb229	a2f16274c1ca4f69	Reviewed both wire versions and the save, restart and failure fixture. Removing the override guard failed the disabled control and write refusal assertions.	holds

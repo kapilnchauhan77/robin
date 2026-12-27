@@ -19,6 +19,17 @@ struct TasksTab: View {
             takeOver
             SwitchRow(model: model, key: .instantCommands, title: "Do simple commands at once",
                       sub: "Plain commands such as \u{201C}undo\u{201D} or \u{201C}new tab\u{201D} run right away, without the model.")
+            if let status = model.plannerPreviewStatus, let planner = model.state?.handsPlanner {
+                let title = "Run several steps per reply (Preview)"
+                let detail = [model.fault(.plannerPreview), status, "Robin still asks for approval when required."]
+                    .compactMap { $0 }.joined(separator: " ")
+                SettingsRow(title: title, sub: detail) {
+                    SaveLabel(model: model, row: .plannerPreview).disabled(planner.overridden)
+                    SwitchControl(title, planner.saved.value) { model.set(.plannerPreview, .bool($0)) }
+                        .disabled(!model.plannerPreviewEditable)
+                        .accessibilityHint(detail)
+                }
+            }
         }
         SettingsGroup(title: "On screen") {
             pointer

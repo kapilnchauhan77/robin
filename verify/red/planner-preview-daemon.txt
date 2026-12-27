@@ -1,0 +1,38 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -p robind --lib -- settings::tests::hands_planner settings::tests::settings_state_is_written_as_the_contract_says
+# defect: crates/robind/src/settings.rs:822 edit: Ignore a valid saved opt-in on daemon startup
+# exit: 101
+# digest: 4b070bd7a35c5e83
+FAIL  planner-preview-daemon. a planted defect made the check fail at crates/robind/src/settings.rs:822: edit: Ignore a valid saved opt-in on daemon startup (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 2m 39s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-planner-switch2726/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 3 tests
+test settings::tests::hands_planner_override_wins_and_invalid_saved_values_use_json ... FAILED
+test settings::tests::settings_state_is_written_as_the_contract_says ... ok
+test settings::tests::hands_planner_choice_survives_restart_and_reload_keeps_the_active_format ... FAILED
+
+failures:
+
+---- settings::tests::hands_planner_override_wins_and_invalid_saved_values_use_json stdout ----
+
+thread 'settings::tests::hands_planner_override_wins_and_invalid_saved_values_use_json' (148357536) panicked at crates/robind/src/settings.rs:932:9:
+assertion `left == right` failed
+  left: Json
+ right: Lines
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- settings::tests::hands_planner_choice_survives_restart_and_reload_keeps_the_active_format stdout ----
+
+thread 'settings::tests::hands_planner_choice_survives_restart_and_reload_keeps_the_active_format' (148357535) panicked at crates/robind/src/settings.rs:969:9:
+assertion failed: restarted.state(&live.get()).active
+
+
+failures:
+    settings::tests::hands_planner_choice_survives_restart_and_reload_keeps_the_active_format
+    settings::tests::hands_planner_override_wins_and_invalid_saved_values_use_json
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 1731 filtered out; finished in 0.07s
+
+error: test failed, to rerun pass `-p robind --lib`

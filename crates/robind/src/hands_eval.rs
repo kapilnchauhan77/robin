@@ -259,6 +259,8 @@ impl Plan {
             Err(e) => return vec![format!("(not understood: {e:?})")],
             Ok(Answer::Act { action, .. }) => format!("{action:?}"),
             Ok(Answer::Ink(ink)) => format!("overlay {}", ink.kind()),
+            Ok(Answer::View(hands::ViewAction::Look { screenshot })) => if *screenshot { "look screenshot" } else { "look" }.into(),
+            Ok(Answer::View(hands::ViewAction::Say { .. })) => "say".into(),
             Ok(Answer::Done { .. }) => return vec!["done".into()],
             Ok(Answer::Fail { reason, .. }) => return vec![format!("gives up: {reason:?}")],
             Ok(Answer::Ask { question, .. }) => return vec![format!("asks you: {question:?}")],

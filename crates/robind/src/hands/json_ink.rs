@@ -22,51 +22,78 @@ impl Ink {
     }
 }
 
-/// Probe the raw fields before the compatibility parser can choose another effect. Walk every
-/// occurrence of a field so a later duplicate cannot hide an annotation in the parsed Value.
-fn has_field(text: &str, key: &str, matches: impl Fn(&str) -> bool) -> bool {
+/// Probe raw fields before the compatibility parser can choose another effect. A later duplicate
+/// must not hide a strict action that the parsed Value would overwrite.
+fn find_field(text: &str, key: &str, classify: impl Fn(&str) -> Option<StrictAction>) -> Option<StrictAction> {
     struct Probe<'a, F> {
         key: &'a str,
-        matches: F,
+        classify: F,
     }
-    impl<'de, F: Fn(&str) -> bool> Visitor<'de> for Probe<'_, F> {
-        type Value = bool;
+    impl<'de, F: Fn(&str) -> Option<StrictAction>> Visitor<'de> for Probe<'_, F> {
+        type Value = Option<StrictAction>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("an object")
         }
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
-            let mut found = false;
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut found = None;
             while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
-                found |= key == self.key && (self.matches)(value.get());
+                if key == self.key && found.is_none() {
+                    found = (self.classify)(value.get());
+                }
             }
             Ok(found)
         }
     }
 
-    serde_json::Deserializer::from_str(text).deserialize_map(Probe { key, matches }).unwrap_or(false)
+    serde_json::Deserializer::from_str(text).deserialize_map(Probe { key, classify }).ok().flatten()
 }
 
-pub(super) fn in_reply(first: &str, mut rest: &str) -> bool {
-    // Keep the single Value parse for ordinary replies without annotation words or JSON escapes.
-    let candidate = |raw: &str| raw.contains(r"\u") || KINDS.iter().any(|&kind| raw.contains(kind));
-    let is_ink = |raw: &str| has_field(raw, "action", |action| {
-        has_field(action, "kind", |kind| serde_json::from_str::<String>(kind).is_ok_and(|kind| KINDS.contains(&kind.trim())))
-    });
-    if candidate(first) && is_ink(first) {
-        return true;
+pub(super) enum StrictAction {
+    Ink,
+    View,
+}
+
+fn classify_kind(kind: &str) -> Option<StrictAction> {
+    match kind.trim() {
+        "look" | "say" => Some(StrictAction::View),
+        kind if KINDS.contains(&kind) => Some(StrictAction::Ink),
+        _ => None,
+    }
+}
+
+fn strict_action(raw: &str) -> Option<StrictAction> {
+    find_field(raw, "action", |action| {
+        find_field(action, "kind", |raw_kind| {
+            classify_kind(&serde_json::from_str::<String>(raw_kind).ok()?)
+        })
+    })
+}
+
+pub(super) fn strict_action_in_reply(first: &str, mut rest: &str) -> Option<StrictAction> {
+    // On ordinary replies, skip the raw field walk. Escapes can hide both the key and the kind.
+    let candidate = |raw: &str| {
+        raw.contains(r"\u") || raw.match_indices(r#""kind""#).any(|(i, key)| {
+            raw[i + key.len()..].trim_start().strip_prefix(':')
+                .and_then(|value| value.trim_start().strip_prefix('"'))
+                .and_then(|value| value.split_once('"'))
+                .is_some_and(|(kind, _)| classify_kind(kind).is_some())
+        })
+    };
+    if let Some(action) = candidate(first).then(|| strict_action(first)).flatten() {
+        return Some(action);
     }
     if !candidate(rest) {
-        return false;
+        return None;
     }
     while let Some((_, raw, tail)) = first_object_with_tail(rest) {
-        if candidate(raw) && is_ink(raw) {
-            return true;
+        if let Some(action) = candidate(raw).then(|| strict_action(raw)).flatten() {
+            return Some(action);
         }
         rest = tail;
     }
-    false
+    None
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,31 @@
+# made by 100x verify mutate
+# command: bash verify/json-view-check.sh all
+# defect: crates/robind/src/hands.rs:3337 edit: Let the follow-up capture after Say bypass the explicit Look guards.
+# exit: 101
+# digest: c46ffb1f5e100f8a
+FAIL  json-view-flow. a planted defect made the check fail at crates/robind/src/hands.rs:3337: edit: Let the follow-up capture after Say bypass the explicit Look guards. (exit 101)
+Predator hands view31 2026-12-27T19:41:04Z logs/hands.5Wp2VC
+    Finished `test` profile [unoptimized] target(s) in 1m 07s
+test hands::tests::json_view_drops_stale_cancelled_and_expired_work_and_counts_each_request ... FAILED
+test hands::tests::json_view_look_respects_front_app_and_snapshot_checks ... FAILED
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 1766 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p robind --lib`
+real	1m7.948s
+user	0m0.002s
+sys	0m0.005s
+thread 'hands::tests::json_view_look_respects_front_app_and_snapshot_checks' (50) panicked at crates/robind/src/hands.rs:4438:21:
+assertion failed: h.on_screen(1070.0, &sc).is_empty() && h.take_jobs().is_empty()
+
+
+failures:
+    hands::tests::json_view_drops_stale_cancelled_and_expired_work_and_counts_each_request
+    hands::tests::json_view_look_respects_front_app_and_snapshot_checks
+
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 1766 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	1m7.948s
+user	0m0.002s
+sys	0m0.005s
+Remote hands exited 101

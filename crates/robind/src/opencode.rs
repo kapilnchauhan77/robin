@@ -743,13 +743,18 @@ mod tests {
         fn new(mode: &str, extra: &str) -> World {
             let rec = tempfile::tempdir().unwrap();
             let me = std::env::current_exe().unwrap();
+            let stat_mode = if cfg!(target_os = "linux") {
+                "stat -c %a"
+            } else {
+                "stat -f %Lp"
+            };
             let script = format!(
                 r#"#!/bin/sh
 REC='{rec}'
 echo "$$" > "$REC/pid"
 pwd -P > "$REC/cwd"
 ls -A . > "$REC/cwd_entries"
-stat -f %Lp .. > "$REC/root_mode"
+{stat_mode} .. > "$REC/root_mode"
 echo "$HOME" > "$REC/home"
 env | cut -d= -f1 | sort > "$REC/env_names"
 printf '%s\n' "$@" > "$REC/args"

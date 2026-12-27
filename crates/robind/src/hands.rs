@@ -403,7 +403,8 @@ Actions (one per turn):
 - {"kind":"type","text":"...","src":"user"} type into the focused element
 - {"kind":"key","keys":"cmd+n"} keys: "return", "esc", "tab", "down", "cmd+n", "cmd+shift+s"
 - {"kind":"click","x":100,"y":200,"el":"e3"} click at screenshot pixels, only when no element id works (canvas, web content)
-- {"kind":"click","el":"e3","button":"right","count":2,"mods":["cmd"]} a right or middle click, a double or triple click (count 1 to 3), with modifiers (cmd, shift, alt, ctrl, fn). All three are optional
+- {"kind":"click","el":"e3","button":"right"} right and middle buttons allow only a single click
+- {"kind":"click","el":"e3","count":2} left clicks allow a count of 1, 2 or 3. Add "mods":["cmd"] for a modifier (cmd, shift, alt, ctrl, fn)
 - {"kind":"scroll","dir":"down","amount":3,"el":"e9"} amount counts steps of three lines. For an exact number use "lines" (1 to 100) instead of "amount"
 - {"kind":"open_app","name":"Notes"}
 - {"kind":"open_url","url":"https://example.com","src":"user"}
@@ -3647,6 +3648,19 @@ mod tests {
         assert_eq!(raw_goal("Robin, search for Robin songs.", "search for robin songs"), "search for Robin songs");
         assert_eq!(raw_goal("Robin, type hello please", "type hello"), "type hello");
         assert_eq!(raw_goal("garbled", "type hello"), "type hello");
+    }
+
+    #[test]
+    fn the_default_prompt_offers_clicks_the_planner_can_execute() {
+        let mut example = false;
+        for line in SYSTEM.lines().filter_map(|s| s.strip_prefix("- ")).filter(|s| s.starts_with(r#"{"kind":"click","#)) {
+            let action = first_object(line).expect("the example is a JSON action");
+            let answer = parse_answer(&json!({"action": action}).to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            if matches!(answer, Answer::Act { how: Some(Gesture::Click { .. }), .. }) {
+                example = true;
+            }
+        }
+        assert!(example, "show how to ask for a specific mouse gesture");
     }
 
     #[test]

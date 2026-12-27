@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cache/robin-build/offline-26" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib -- hands::json_pointer_tests hands::lines::tests::a_move_points hands::lines::tests::a_drag_with
+# defect: crates/robind/src/hands.rs:3362 edit: Send the approval label as the Lines drag source identity again
+# exit: 101
+# digest: cb898c3b32ff829e
+FAIL  shared-drag-endpoints. a planted defect made the check fail at crates/robind/src/hands.rs:3362: edit: Send the approval label as the Lines drag source identity again (exit 101)
+running 11 tests
+....... 7/11
+hands::lines::tests::a_drag_with_an_unnamed_end_or_to_the_trash_asks --- FAILED
+hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things --- FAILED
+..
+failures:
+
+---- hands::lines::tests::a_drag_with_an_unnamed_end_or_to_the_trash_asks stdout ----
+
+thread 'hands::lines::tests::a_drag_with_an_unnamed_end_or_to_the_trash_asks' (144128987) panicked at crates/robind/src/hands/lines.rs:3549:13:
+assertion `left == right` failed
+  left: (Some("New Note to a place"), None)
+ right: (Some("New Note"), Some("AXButton"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things stdout ----
+
+thread 'hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things' (144128988) panicked at crates/robind/src/hands/lines.rs:3525:13:
+assertion `left == right` failed
+  left: (Some("New Note to Note body"), None)
+ right: (Some("New Note"), Some("AXButton"))
+
+
+failures:
+    hands::lines::tests::a_drag_with_an_unnamed_end_or_to_the_trash_asks
+    hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things
+
+test result: FAILED. 9 passed; 2 failed; 0 ignored; 0 measured; 1687 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p robind --lib`

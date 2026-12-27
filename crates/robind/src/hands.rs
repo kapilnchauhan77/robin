@@ -24,6 +24,8 @@ mod lines;
 #[cfg(test)]
 mod json_gestures;
 #[cfg(test)]
+mod json_pointer_tests;
+#[cfg(test)]
 mod notes_tests;
 pub(crate) use lines::private_host;
 pub use lines::{spares, system, Format};
@@ -407,6 +409,9 @@ Actions (one per turn):
 - {"kind":"click","x":100,"y":200,"el":"e3"} click at screenshot pixels, only when no element id works (canvas, web content)
 - {"kind":"click","el":"e3","button":"right"} right and middle buttons allow only a single click
 - {"kind":"click","el":"e3","count":2} left clicks allow a count of 1, 2 or 3. Add "mods":["cmd"] for a modifier (cmd, shift, alt, ctrl, fn)
+- {"kind":"move","el":"e7"} move the pointer without clicking
+- {"kind":"drag","from":{"el":"e3"},"to":{"el":"e9"}} drag between two targets
+For a move target or either drag endpoint, use an element id or a complete {"x":100,"y":200} pair in the current screenshot, never both.
 - {"kind":"scroll","dir":"down","amount":3,"el":"e9"} amount counts steps of three lines. For an exact number use "lines" (1 to 100) instead of "amount"
 - {"kind":"open_app","name":"Notes"}
 - {"kind":"open_url","url":"https://example.com","src":"user"}
@@ -447,9 +452,9 @@ pub enum Action {
     Skill { name: String, args: Value },
     Tool { server: String, name: String, args: Value },
     Wait { ms: u64 },
-    /// The pointer goes there and nothing is pressed (lines mode). It never changes an app (I29).
+    /// The pointer goes there and nothing is pressed. It never changes an app (I29).
     Move { el: Option<String>, x: f64, y: f64 },
-    /// Press at one end, move, let go at the other (lines mode).
+    /// Press at one end, move, let go at the other.
     Drag { from: End, to: End },
     /// A menu item by its path, without opening the menu on the screen (lines mode).
     Menu { path: Vec<String> },
@@ -502,6 +507,56 @@ impl Action {
             Action::SetValue { text, .. } | Action::Type { text, .. } => Some(text),
             _ => None,
         }
+    }
+}
+
+/// The JSON pointer targets are exclusive, including when an extra field is null.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PointerTarget {
+    Element(PointerElement),
+    Point(PointerPoint),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerElement {
+    el: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerPoint {
+    x: f64,
+    y: f64,
+}
+
+impl PointerTarget {
+    fn end(self) -> Result<End, &'static str> {
+        match self {
+            Self::Element(PointerElement { el }) if !el.trim().is_empty() => Ok(End { el: Some(el.trim().into()), x: 0.0, y: 0.0 }),
+            Self::Point(PointerPoint { x, y }) if x.is_finite() && y.is_finite() => Ok(End { el: None, x, y }),
+            _ => Err("invalid pointer target"),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum PointerAction {
+    Move(PointerTarget),
+    Drag { from: PointerTarget, to: PointerTarget },
+}
+
+impl PointerAction {
+    fn action(self) -> Result<Action, String> {
+        Ok(match self {
+            Self::Move(target) => {
+                let End { el, x, y } = target.end()?;
+                Action::Move { el, x, y }
+            }
+            Self::Drag { from, to } => Action::Drag { from: from.end()?, to: to.end()? },
+        })
     }
 }
 
@@ -669,6 +724,7 @@ pub fn parse_action(a: &Value) -> Result<(Action, Option<Gesture>), String> {
             how = g;
             action
         }
+        "move" | "drag" => serde_json::from_value::<PointerAction>(a.clone()).map_err(|_| "invalid pointer action")?.action()?,
         "scroll" => {
             let (action, g) = parse_scroll(a)?;
             how = g;
@@ -695,15 +751,18 @@ pub fn parse_action(a: &Value) -> Result<(Action, Option<Gesture>), String> {
 }
 
 /// The first JSON object in `text` (prose and code fences around it are skipped).
-fn first_object(text: &str) -> Option<Value> {
+fn first_object(text: &str) -> Option<(Value, &str)> {
     text.match_indices('{').find_map(|(i, _)| {
-        serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next().and_then(Result::ok).filter(Value::is_object)
+        let mut values = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
+        let value = values.next()?.ok().filter(Value::is_object)?;
+        // The typed pointer parser uses the original fields so JSON object keys cannot silently overwrite each other.
+        Some((value, &text[i..i + values.byte_offset()]))
     })
 }
 
 /// Parses the model's whole answer (section 1.3).
 pub fn parse_answer(text: &str) -> Result<Answer, String> {
-    let v = first_object(text).ok_or("no json")?;
+    let (v, raw) = first_object(text).ok_or("no json")?;
     let say: String = s(&v, "say").unwrap_or_default().chars().take(300).collect();
     if let Some(reason) = s(&v, "fail") {
         return Ok(Answer::Fail { reason: reason.chars().take(200).collect(), missing: s(&v, "missing").map(|m| m.chars().take(60).collect()) });
@@ -728,6 +787,14 @@ pub fn parse_answer(text: &str) -> Result<Answer, String> {
         return Ok(Answer::Ask { question, options });
     }
     match action {
+        Some(a) if a["kind"].as_str().is_some_and(|k| matches!(k.trim(), "move" | "drag")) => {
+            #[derive(serde::Deserialize)]
+            struct PointerReply {
+                action: PointerAction,
+            }
+            let reply: PointerReply = serde_json::from_str(raw).map_err(|_| "invalid pointer action")?;
+            Ok(Answer::Act { say, action: reply.action.action()?, done, how: None })
+        }
         Some(a) => parse_action(a).map(|(action, how)| Answer::Act { say, action, done, how }),
         None if done => Ok(Answer::Done { say }),
         None => Err("no action".into()),
@@ -741,6 +808,17 @@ pub fn to_global(x: f64, y: f64, img_w: f64, img_h: f64, d: Rect) -> (f64, f64) 
     let m = look::Mark::new(look::MarkKind::Circle, Rect { x, y, w: 0.0, h: 0.0 }, None);
     let p = look::to_points(&m, img_w, img_h, d);
     (p.x, p.y)
+}
+
+/// A JSON pointer target must lie in the current picture, including after converting to wire precision.
+fn pointer_point(sc: &Screen, d: Rect, x: f64, y: f64) -> Option<(f64, f64)> {
+    if sc.image_b64.as_deref().is_none_or(str::is_empty) || !sc.width.is_finite() || !sc.height.is_finite()
+        || !(0.0..sc.width).contains(&x) || !(0.0..sc.height).contains(&y)
+    {
+        return None;
+    }
+    let (gx, gy) = to_global(x, y, sc.width, sc.height, d);
+    ((d.x..d.x + d.w).contains(&gx) && (d.y..d.y + d.h).contains(&gy)).then_some((gx, gy))
 }
 
 /// Global points → screenshot pixels, for the element list the model sees.
@@ -1394,6 +1472,7 @@ impl Task {
             Err(_) | Ok(Answer::Act { action: Action::OpenApp { .. }, .. }) => true,
             // A point in the picture: the elements do not tell what a canvas or a page shows there now.
             Ok(Answer::Act { action: Action::Click { el, .. }, .. }) => same && el.as_ref().and_then(|e| self.element(e)).is_some_and(|e| is_control(&e.role)),
+            Ok(Answer::Act { action: Action::Move { .. } | Action::Drag { .. }, .. }) => false,
             Ok(_) => same,
         }
     }
@@ -2469,7 +2548,7 @@ impl Hands {
             self.end(now, "stopped", "denied", Some((DENIED, false)), out);
             return;
         }
-        if now >= t.deadline && matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { .. })) {
+        if now >= t.deadline && matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { .. }) || !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. })) {
             return self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), out);
         }
         let Phase::Approve { planned, since, choice, touched } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
@@ -2479,6 +2558,7 @@ impl Hands {
         // The OK was for the screen the card was about. Keys and clicks land wherever the focus is now, a button ("Delete",
         // "Send") acts on what is selected now, and a browser click on what the page shows now: after the user worked in an app
         // or switched to another one, Robin looks again and asks again.
+        let json_pointer = !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. });
         let on_screen_now = match &planned.action {
             Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. } | Action::Press { .. } => true,
             Action::OpenPath { .. } => true,
@@ -2486,7 +2566,9 @@ impl Hands {
         };
         let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
         let switched = matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b);
-        if on_screen_now && (switched || touched.is_some_and(|x| now - x > own_key_ms)) {
+        if json_pointer && (t.front_moved || switched || touched.is_some())
+            || on_screen_now && (switched || touched.is_some_and(|x| now - x > own_key_ms))
+        {
             t.last_sig = None; // the same action again is not a loop
             t.repeats = 0;
             // The lines behind it were planned for the screen the card was about.
@@ -2923,6 +3005,12 @@ impl Hands {
             Action::Move { x, y, .. } => {
                 let (gx, gy) = match el {
                     Some(e) => center(e.frame),
+                    None if !t.ln.on => {
+                        let Some(p) = pointer_point(sc, d, *x, *y).filter(|_| self.cfg.images) else {
+                            return Checked::Bad("use a point inside the current screenshot".into());
+                        };
+                        p
+                    }
                     None => to_global(*x, *y, sc.width, sc.height, d),
                 };
                 at = Some((gx, gy));
@@ -2942,7 +3030,14 @@ impl Hands {
                             None => return Checked::Bad(format!("no element {id}")),
                         },
                         None => {
-                            let g = to_global(e.x, e.y, sc.width, sc.height, d);
+                            let g = if t.ln.on {
+                                to_global(e.x, e.y, sc.width, sc.height, d)
+                            } else {
+                                let Some(p) = pointer_point(sc, d, e.x, e.y).filter(|_| self.cfg.images) else {
+                                    return Checked::Bad("use a point inside the current screenshot".into());
+                                };
+                                p
+                            };
                             ends.push((t.element_at(g.0, g.1), g));
                         }
                     }
@@ -2952,6 +3047,9 @@ impl Hands {
                     None => json!({"x": (g.0 * 10.0).round() / 10.0, "y": (g.1 * 10.0).round() / 10.0}),
                 };
                 wire = json!({"kind": "drag", "from": end_json(from, ends[0].1), "to": end_json(to, ends[1].1)});
+                if let Some(hit) = ends[1].0.filter(|h| to.el.is_none() && !h.label.trim().is_empty() && !h.id.is_empty()) {
+                    wire["to"]["under"] = json!(hit.id);
+                }
                 let name = |h: Option<&Element>| h.map(|h| one_line(&h.label, 30)).filter(|l| !l.is_empty()).unwrap_or_else(|| "a place".into());
                 label = format!("{} to {}", name(ends[0].0), name(ends[1].0));
                 at = Some(ends[0].1);
@@ -3041,7 +3139,7 @@ impl Hands {
             Verdict::Allow if t.unnamed_answer && (t.tainted || t.trust != Trust::User) && !matches!(action, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. } | Action::Move { .. }) => {
                 Verdict::Ask(Why::Provenance)
             }
-            Verdict::Allow if t.tainted && carries_text => Verdict::Ask(Why::Provenance),
+            Verdict::Allow if t.tainted && (carries_text || !t.ln.on && matches!(action, Action::Drag { .. })) => Verdict::Ask(Why::Provenance),
             // A goal Robin read (a notification) or a guide's step: only what that trust allows runs without the OK.
             // Guide trust names a control: a container that lends its name to a point does not count.
             Verdict::Allow if !t.trust.allows(&action, if control || !matches!(action, Action::Press { .. } | Action::Click { .. }) { &label } else { "" }, &t.goal) => Verdict::Ask(Why::Provenance),
@@ -3123,7 +3221,8 @@ impl Hands {
         // Robin's own settings are in front (a look at them has no elements): the app would refuse this step, and an OK
         // for it would lead nowhere. A click or typing in the web page would ask for the OK again after each OK: this look
         // is not of the page. Opening an app, a page or another skill still works.
-        let on_screen = matches!(action.kind(), "press" | "set_value" | "focus" | "type" | "key" | "click" | "scroll") || on_the_page(&action);
+        let pointer = matches!(action, Action::Move { .. } | Action::Drag { .. });
+        let on_screen = pointer || matches!(action.kind(), "press" | "set_value" | "focus" | "type" | "key" | "click" | "scroll") || on_the_page(&action);
         if let Some(t) = self.task.as_mut().filter(|_| on_screen) {
             if t.screen.as_ref().is_some_and(|s| s.front_app.as_deref() == Some("Robin") && s.elements.is_empty()) {
                 t.paused_by.push("settings");
@@ -3131,7 +3230,8 @@ impl Hands {
             }
             // Another app came to the front since the look (a call, a chat): the step is for the window that was there.
             let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
-            if t.front_moved && matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b) {
+            let switched = matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b);
+            if pointer && (t.front_moved || switched) || t.front_moved && switched {
                 return self.look(now, out);
             }
         }
@@ -3245,8 +3345,11 @@ impl Hands {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
                 // An instant action has no model run. Bind it to the window from its own fresh look so the app
                 // checks the destination and keeps the wheel over that window. Older replies lack a process id.
-                let expect = if t.run.is_some() {
+                let mut expect = if t.run.is_some() {
                     Some(Box::new(lines::expect_for(t, &p.wire, &p.label)))
+                } else if matches!(a, Action::Move { .. } | Action::Drag { .. }) {
+                    let sc = t.screen.as_ref().unwrap();
+                    Some(Box::new(crate::ipc::Expect { pid: sc.pid, window: sc.window, ..Default::default() }))
                 } else if t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. }) {
                     t.screen.as_ref().filter(|s| s.pid.is_some()).map(|s| Box::new(crate::ipc::Expect {
                         pid: s.pid, window: s.window, ..Default::default()
@@ -3254,6 +3357,18 @@ impl Hands {
                 } else {
                     None
                 };
+                // Native drag checks the source identity. The approval card describes both endpoints.
+                let pointer_source = match a {
+                    Action::Drag { .. } => Some(&p.wire["from"]),
+                    Action::Move { .. } if t.run.is_none() => Some(&p.wire),
+                    _ => None,
+                };
+                if let (Some(source), Some(expect)) = (pointer_source, expect.as_mut()) {
+                    let target = source["el"].as_str().and_then(|id| t.element(id))
+                        .or_else(|| t.element_at(n(source, "x")?, n(source, "y")?));
+                    expect.role = target.map(|e| e.role.clone());
+                    expect.label = target.map(|e| e.label.clone());
+                }
                 lines::note_sent(t, now, &a, &p.wire);
                 // The app counts `amount` in steps of three lines. A phrase says lines.
                 let mut wire = p.wire;
@@ -3382,10 +3497,13 @@ impl Hands {
             }
             self.last_esc = Some(now);
         }
-        if let Some(Phase::Approve { planned, touched, .. }) = self.task.as_mut().map(|t| &mut t.phase) {
-            // A scroll moves something else under the point of a click.
-            if matches!(kind, "click" | "key") || kind == "scroll" && matches!(planned.action, Action::Click { .. }) {
-                touched.get_or_insert(now);
+        if let Some(t) = self.task.as_mut() {
+            if let Phase::Approve { planned, touched, .. } = &mut t.phase {
+                // A scroll can change what is under a point or where a listed element is.
+                let pointer = !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. });
+                if matches!(kind, "click" | "key") || kind == "scroll" && (pointer || matches!(planned.action, Action::Click { .. })) {
+                    touched.get_or_insert(now);
+                }
             }
         }
         let kind = match kind {
@@ -3412,6 +3530,12 @@ impl Hands {
         let nudge = is_nudge(kind);
         match &mut t.phase {
             // The action in flight finishes, nothing new starts. A click or key outweighs the pointer that led to it.
+            Phase::Act { act, kind: "move" | "drag", .. }
+                if !t.ln.on && matches!(kind, "click" | "key") && t.pause_after_act.is_none_or(|(k, _, _)| is_nudge(k)) =>
+            {
+                send(out, Outgoing::ActCancel { id: act.clone() });
+                t.pause_after_act = Some((kind, now, t.pause_after_act.is_some_and(|p| p.2)));
+            }
             Phase::Act { .. } => {
                 // Only the bar's own pause ends when the bar lets go. The one after they went to another app stays.
                 if !nudge && kind != BAR || t.pause_after_act.is_none_or(|(k, _, away)| is_nudge(k) && !(kind == BAR && away)) {
@@ -3686,7 +3810,7 @@ mod tests {
     fn the_default_prompt_offers_clicks_the_planner_can_execute() {
         let mut example = false;
         for line in SYSTEM.lines().filter_map(|s| s.strip_prefix("- ")).filter(|s| s.starts_with(r#"{"kind":"click","#)) {
-            let action = first_object(line).expect("the example is a JSON action");
+            let (action, _) = first_object(line).expect("the example is a JSON action");
             let answer = parse_answer(&json!({"action": action}).to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
             if matches!(answer, Answer::Act { how: Some(Gesture::Click { .. }), .. }) {
                 example = true;

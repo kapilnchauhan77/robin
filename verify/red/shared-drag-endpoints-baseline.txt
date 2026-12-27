@@ -1,0 +1,30 @@
+
+running 2 tests
+hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things --- FAILED
+hands::json_pointer_tests::json_pointer_dispatches_one_gesture_bound_to_the_look --- FAILED
+
+failures:
+
+---- hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things stdout ----
+
+thread 'hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things' (144117309) panicked at crates/robind/src/hands/lines.rs:3525:13:
+assertion `left == right` failed
+  left: (Some("New Note to Note body"), None)
+ right: (Some("New Note"), Some("AXButton"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::json_pointer_tests::json_pointer_dispatches_one_gesture_bound_to_the_look stdout ----
+
+thread 'hands::json_pointer_tests::json_pointer_dispatches_one_gesture_bound_to_the_look' (144117308) panicked at crates/robind/src/hands/json_pointer_tests.rs:78:9:
+assertion `left == right` failed
+  left: Object {"from": Object {"el": String("e3")}, "kind": String("drag"), "to": Object {"x": Number(350.0), "y": Number(80.0)}}
+ right: Object {"from": Object {"el": String("e3")}, "kind": String("drag"), "to": Object {"under": String("e9"), "x": Number(350.0), "y": Number(80.0)}}
+
+
+failures:
+    hands::json_pointer_tests::json_pointer_dispatches_one_gesture_bound_to_the_look
+    hands::lines::tests::a_move_points_and_asks_nothing_and_a_drag_goes_between_two_named_things
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1696 filtered out; finished in 0.07s
+
+error: test failed, to rerun pass `-p robind --lib`

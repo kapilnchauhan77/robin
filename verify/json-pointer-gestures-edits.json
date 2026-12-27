@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "let reply: PointerReply = serde_json::from_str(raw).map_err(|_| \"invalid pointer action\")?;",
+    "replace": "let reply: PointerReply = serde_json::from_value(v).map_err(|_| \"invalid pointer action\")?;",
+    "why": "Allow duplicate endpoint fields to collapse to their last value"
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "Ok(Answer::Act { say, action: reply.action.action()?, done, how: None })",
+    "replace": "let action = match reply.action.action()? { Action::Drag { from, to } => Action::Drag { from: to, to: from }, action => action }; Ok(Answer::Act { say, action, done, how: None })",
+    "why": "Swap the drag source and destination before handing the action to the safety check"
+  }
+]

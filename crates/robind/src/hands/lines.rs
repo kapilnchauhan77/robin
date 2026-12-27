@@ -3510,23 +3510,44 @@ mod tests {
         let a = acts(&o);
         assert_eq!((a.len(), a[0].1["kind"].as_str(), a[0].1["el"].as_str()), (1, Some("move"), Some("e4")));
         assert!(choice(&o).is_none());
-        let mut h = hands();
-        let j = start(&mut h, "tidy up", 1000.0);
-        let o = write(&mut h, 1100.0, &j, "drag e4 e9\n", 100);
-        let a = acts(&o);
-        assert_eq!(a.len(), 1, "{o:?}");
-        assert_eq!((&a[0].1["kind"], &a[0].1["from"]["el"], &a[0].1["to"]["el"]), (&json!("drag"), &json!("e4"), &json!("e9")));
+        for (line, from, to) in [
+            ("drag #4 #9\n", json!({"el":"e4"}), json!({"el":"e9"})),
+            ("drag 80,40 60,220\n", json!({"x":140.0,"y":20.0}), json!({"x":130.0,"y":110.0,"under":"e9"})),
+        ] {
+            let mut h = hands();
+            let j = start(&mut h, "tidy up", 1000.0);
+            let o = write(&mut h, 1100.0, &j, line, 100);
+            assert!(choice(&o).is_none());
+            assert_eq!(acts(&o).len(), 1);
+            let Some(Outgoing::Act { action, expect: Some(expect), snapshot, .. }) =
+                sends(&o).into_iter().find(|m| matches!(m, Outgoing::Act { .. })) else { panic!("expected drag") };
+            assert_eq!((expect.pid, expect.window, snapshot.as_deref()), (Some(812), Some(4411), Some("s1")));
+            assert_eq!((expect.label.as_deref(), expect.role.as_deref()), (Some("New Note"), Some("AXButton")));
+            assert_eq!(action, &json!({"kind":"drag","from":from,"to":to}));
+        }
     }
 
     #[test]
     fn a_drag_with_an_unnamed_end_or_to_the_trash_asks() {
-        for line in ["drag e4 100,100", "drag e4 e2"] {
+        for (line, description, from, to, label, role) in [
+            ("drag e4 100,100", "New Note to a place", json!({"el":"e4"}), json!({"x":150.0,"y":50.0}), Some("New Note"), Some("AXButton")),
+            ("drag 100,100 e2", "a place to Trash", json!({"x":150.0,"y":50.0}), json!({"el":"e2"}), None, None),
+            ("drag e4 860,620", "New Note to Trash", json!({"el":"e4"}), json!({"x":530.0,"y":310.0,"under":"e2"}), Some("New Note"), Some("AXButton")),
+        ] {
             let mut h = hands();
             let mut els = notes_els();
             els.push(el("e2", "AXButton", "Trash", 500.0, 300.0));
             let j = start_with(&mut h, "tidy up", 1000.0, els);
             let o = write(&mut h, 1100.0, &j, &format!("{line}\n"), 100);
-            assert!(acts(&o).is_empty() && choice(&o).is_some(), "{line}: {o:?}");
+            assert!(acts(&o).is_empty());
+            let (cid, text) = choice(&o).expect("drag requires approval");
+            assert!(text.contains(description));
+            let approved = h.on_choice(1200.0, &cid, true, None);
+            assert_eq!(acts(&approved).len(), 1);
+            let Some(Outgoing::Act { action, expect: Some(expect), .. }) =
+                sends(&approved).into_iter().find(|m| matches!(m, Outgoing::Act { .. })) else { panic!("expected drag") };
+            assert_eq!((expect.label.as_deref(), expect.role.as_deref()), (label, role));
+            assert_eq!(action, &json!({"kind":"drag","from":from,"to":to}));
         }
     }
 

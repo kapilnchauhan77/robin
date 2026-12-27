@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "Action::Drag { .. } => Some(&p.wire[\"from\"]),",
+    "replace": "Action::Drag { .. } if t.run.is_none() => Some(&p.wire[\"from\"]),",
+    "why": "Send the approval label as the Lines drag source identity again"
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "                if let Some(hit) = ends[1].0.filter(|h| to.el.is_none() && !h.label.trim().is_empty() && !h.id.is_empty()) {\n                    wire[\"to\"][\"under\"] = json!(hit.id);\n                }\n",
+    "replace": "",
+    "why": "Omit the snapshot binding for a named coordinate destination"
+  }
+]

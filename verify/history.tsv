@@ -910,3 +910,15 @@ ts	id	event	commit	hash	note	result
 2026-12-27T08:09:25Z	keypress-discard-scan	sync	2b75a96	a6da7e2d57df0648	Reviewed the key arm and shared predicate. Eight focused tests passed. Both edits to the guard on line 2946 failed their tests without timeouts. Coverage is sampled on synthetic windows and fake application responses.	holds
 2026-12-27T08:10:13Z	headless-model-catalog	mutate	2b75a96	8c3cfbd852982de8	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/headless-model-catalog.txt	killed 1 of 1
 2026-12-27T08:10:14Z	headless-model-catalog	sync	2b75a96	8c3cfbd852982de8	The actual CLI passed with isolated homes, a fake credential helper and loopback catalogs. The built-in output assertion catches the exact line 42 edit.	holds
+2026-12-27T09:09:38Z	planner-handoff-locality	add	132321a	7a44005373f1d64c	Both planners refuse handoffs for local, untrusted, tainted or quoted-only goals and after Do it here on this task. A new eligible task can offer again.	unchecked
+2026-12-27T09:09:39Z	planner-handoff-payload	add	132321a	7a44005373f1d64c	A planner handoff cannot carry its own payload or conflict with another response. Every handoff event carries the original user request and trusted steers only.	unchecked
+2026-12-27T09:09:39Z	planner-handoff-click	add	132321a	7a44005373f1d64c	A planner suggestion waits for a click. Cancel, voice approval, and late answers cannot send it. A clicked Dot handoff goes to the existing Dot flow as an unnamed offer.	unchecked
+2026-12-27T09:16:18Z	planner-handoff-locality	run	132321a	c31aebdb8fe9591b	exit 0, 7 s	holds
+2026-12-27T09:16:25Z	planner-handoff-payload	run	132321a	c31aebdb8fe9591b	exit 0, 0.3 s	holds
+2026-12-27T09:16:26Z	planner-handoff-click	run	132321a	c31aebdb8fe9591b	exit 0, 0.3 s	holds
+2026-12-27T09:29:13Z	planner-handoff-locality	mutate	132321a	c31aebdb8fe9591b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-locality.txt	killed 1 of 1
+2026-12-27T09:32:50Z	planner-handoff-payload	mutate	132321a	c31aebdb8fe9591b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-payload.txt	killed 1 of 1
+2026-12-27T09:37:04Z	planner-handoff-click	mutate	132321a	c31aebdb8fe9591b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-click.txt	killed 1 of 1
+2026-12-27T09:37:17Z	planner-handoff-locality	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Removing the local-choice guard failed the JSON and Lines regressions.	holds
+2026-12-27T09:37:19Z	planner-handoff-payload	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Removing the JSON unknown-fields check failed the payload rejection test.	holds
+2026-12-27T09:37:20Z	planner-handoff-click	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Marking the planner Dot offer as named failed both planner journey tests.	holds

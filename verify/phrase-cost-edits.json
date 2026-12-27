@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/diagram/trigger.rs",
+    "find": "    } else if exit_phrase(&s) {",
+    "replace": "    } else if exit_phrase(norm) {",
+    "why": "Check the unstripped diagram text for an addressed exit."
+  },
+  {
+    "file": "crates/robind/src/diagram/trigger.rs",
+    "find": "        let rest = if TOPIC_PREP.contains(first) {\n            &rest[1..]",
+    "replace": "        let rest = if TOPIC_PREP.contains(first) {\n            rest",
+    "why": "Include the topic preposition in the diagram's topic."
+  },
+  {
+    "file": "crates/robind/src/history.rs",
+    "find": "    matches!(c.split_once(' '), Some((\"refresh\" | \"update\" | \"rebuild\", \"my history\" | \"your history\" | \"the history\" | \"history\")))",
+    "replace": "    matches!(c.split_once(' ').map(|(verb, subject)| (verb, subject.trim_start())), Some((\"refresh\" | \"update\" | \"rebuild\", \"my history\" | \"your history\" | \"the history\" | \"history\")))",
+    "why": "Accept extra whitespace inside an exact history refresh phrase."
+  },
+  {
+    "file": "crates/robind/src/providers.rs",
+    "find": "        once |= [&[\"just\", \"this\", \"time\"][..], &[\"this\", \"time\"], &[\"just\", \"once\"], &[\"once\"]]",
+    "replace": "        once |= [&[\"this\", \"time\"][..], &[\"just\", \"this\", \"time\"], &[\"just\", \"once\"], &[\"once\"]]",
+    "why": "Consume the shorter model suffix first and strand its leading word."
+  }
+]

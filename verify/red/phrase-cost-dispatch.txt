@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: bash verify/phrase-cost-check.sh
+# defect: crates/robind/src/diagram/trigger.rs:121 edit: Check the unstripped diagram text for an addressed exit.
+# exit: 101
+# digest: ccc1cd3654e0ea36
+FAIL  phrase-cost-dispatch. a planted defect made the check fail at crates/robind/src/diagram/trigger.rs:121: edit: Check the unstripped diagram text for an addressed exit. (exit 101)
+Predator hands phrase32 2026-12-27T20:07:49Z logs/hands.ue60bc
+    Finished `test` profile [unoptimized] target(s) in 8.54s
+test diagram::trigger::tests::phrase_cost_diagram_preserves_topics_and_addressed_exits ... FAILED
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1772 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m8.596s
+user	0m0.002s
+sys	0m0.002s
+  left: None
+ right: Some(Stop)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diagram::trigger::tests::phrase_cost_diagram_preserves_topics_and_addressed_exits
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1772 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m8.596s
+user	0m0.002s
+sys	0m0.002s
+Remote hands exited 101

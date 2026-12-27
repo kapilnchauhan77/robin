@@ -94,7 +94,7 @@ fn json_pointer_requires_an_ok_for_a_dangerous_or_untrusted_drag() {
     ] {
         for hook in [Hook::Approve, Hook::Deny] {
             let mut h = Hands::new(AppIndex::from_entries(vec![]));
-            let job = start(&mut h, trust.clone(), screen());
+            let job = start(&mut h, trust, screen());
             let out = answer(&mut h, &job, action);
             assert!(choice(&out) && acts(&out).is_empty(), "approval required for {action}");
             let dispatch = h.on_hook(40.0, &hook);

@@ -890,7 +890,7 @@ fn color_of(w: &str) -> Option<Color> {
         return Some(Color(l));
     }
     let hex = l.strip_prefix('#')?;
-    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Color(l))
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(Color(l))
 }
 
 fn shape(w: &str) -> Option<Shape> {

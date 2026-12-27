@@ -629,6 +629,7 @@ impl Dot {
         self.act(now, Look::Send, Some(&reference), "mail.dot_send", json!({"ref": reference, "to": to, "from": from, "body": body}), SEND_WAIT_MS, out);
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Mail actions pass their payload, timeout and output separately")]
     fn act(&mut self, now: f64, what: Look, reference: Option<&str>, skill: &str, args: Value, wait: f64, out: &mut Vec<DOut>) {
         self.next += 1;
         if self.mail_blocked {
@@ -689,12 +690,10 @@ impl Dot {
         match (a.what, a.reference) {
             (Look::Send, Some(r)) => self.sent(now, &r, ok, error, &mut out),
             (Look::Check, Some(r)) => self.checked(now, &r, ok, data["found"].as_str(), &mut out),
-            (Look::Replies, _) => {
-                if ok {
-                    for reply in data["replies"].as_array().into_iter().flatten().take(8) {
-                        if let (Some(r), Some(text)) = (reply["ref"].as_str(), reply["text"].as_str()) {
-                            self.replied(now, r, text, &mut out);
-                        }
+            (Look::Replies, _) if ok => {
+                for reply in data["replies"].as_array().into_iter().flatten().take(8) {
+                    if let (Some(r), Some(text)) = (reply["ref"].as_str(), reply["text"].as_str()) {
+                        self.replied(now, r, text, &mut out);
                     }
                 }
             }
@@ -2011,7 +2010,7 @@ mod tests {
         assert!(d.on_choice(T + 121_500.0, &id, true, Some(0), None).is_empty());
         assert!(acts(&ask(&mut d, T + 122_000.0, WORDS, true)).is_empty());
         let after = mail.serve(&mut d, T + 122_500.0, &o);
-        assert_eq!(mail.taken, [r.clone()]);
+        assert_eq!(mail.taken, std::slice::from_ref(&r));
         assert_eq!(said(&after), ["Sent to your dot. I\u{2019}ll look for its answer."]);
         assert_eq!((file(&dir, &r)["state"].as_str(), file(&dir, &r)["words"].as_str()), (Some("sent"), Some("")), "the words leave the disk once Mail has the message");
         no_private_words(&[o, after].concat());
@@ -2154,7 +2153,7 @@ mod tests {
             let o = d.tick(now);
             polls += acts(&o).len();
             mail.serve(&mut d, now, &o);
-            cards.extend(o.iter().filter_map(|o| card_of(o)));
+            cards.extend(o.iter().filter_map(card_of));
         }
         assert_eq!(cards, [
             ("No answer yet from your dot. I keep looking.".to_string(), vec!["Open dot".to_string(), "Ask Codex".to_string()]),

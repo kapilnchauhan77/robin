@@ -2253,7 +2253,7 @@ mod tests {
         l.on_say(2600.0, &id, 1, "It is a calendar. Next".into());
         let o = l.on_hook(2700.0, &Hook::Clear);
         assert!(sends(&o).contains(&&Outgoing::SpeakStop), "{o:?}");
-        assert!(speaks(&l.on_model_done(2900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Next."}).to_string())).as_slice()).is_empty());
+        assert!(speaks(l.on_model_done(2900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Next."}).to_string())).as_slice()).is_empty());
         // Cleared before anything was said: nothing to stop. Cleared after the whole answer went out: the app's Esc stops it.
         let mut l = Look::new("haiku");
         let id = asked(&mut l, 3, "what is this", 4000.0);

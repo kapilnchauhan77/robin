@@ -149,7 +149,7 @@ impl Lang {
         for (i, c) in raw.char_indices() {
             seen.push(c);
             let n = norm(&seen);
-            if self.names.iter().any(|name| *name == n) {
+            if self.names.contains(&n) {
                 let rest = &raw[i + c.len_utf8()..];
                 // A longer word that only begins like the name is another word. (Not for scripts without spaces.)
                 let glued = c.is_ascii_alphanumeric() && rest.chars().next().is_some_and(|x| x.is_ascii_alphanumeric());

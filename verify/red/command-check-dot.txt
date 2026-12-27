@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib dot::tests::a_reply_is_shown_and_starts_nothing
+# defect: crates/robind/src/dot.rs:693 edit: Accept a failed poll response and discard a successful poll response
+# exit: 101
+# digest: e4512e92343702ed
+FAIL  command-check-dot. a planted defect made the check fail at crates/robind/src/dot.rs:693: edit: Accept a failed poll response and discard a successful poll response (exit 101)
+running 1 test
+dot::tests::a_reply_is_shown_and_starts_nothing --- FAILED
+
+failures:
+
+---- dot::tests::a_reply_is_shown_and_starts_nothing stdout ----
+
+thread 'dot::tests::a_reply_is_shown_and_starts_nothing' (144515528) panicked at crates/robind/src/dot.rs:2125:29:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    dot::tests::a_reply_is_shown_and_starts_nothing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1702 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

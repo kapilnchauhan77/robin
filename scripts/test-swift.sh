@@ -16,7 +16,7 @@ swiftc -Onone -parse-as-library -swift-version 6 -suppress-warnings -o "$OUT/tes
 mkdir "$OUT/home"
 unset ROBIN_ONLY
 case "${1:-}" in
-  --bar|--dot|--settle|--status|--tasks|--providers|--mark) export ROBIN_ONLY="${1#--}" ;;
+  --bar|--dot|--settle|--status|--tasks|--providers|--mark|--choice) export ROBIN_ONLY="${1#--}" ;;
 esac
 if [ -n "${ROBIN_ONLY:-}" ] && [ -n "${ROBIN_KEEP_BIN:-}" ]; then
   cp "$OUT/tests" "$ROBIN_KEEP_BIN"

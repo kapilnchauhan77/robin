@@ -274,6 +274,9 @@ final class Card {
     var onPlaced: ((NSRect) -> Void)?
     /// Dragging the text out ends an answer card. A choice card stays: its buttons still need their text.
     var hideAfterDrag = true
+    /// A choice must fit with its controls. Other answers keep their ordinary line limit.
+    var showsWholeText = false
+    private(set) var isCut = false
 
     /// `panel`: the tests bring one that never comes on the screen.
     init(panel: NSPanel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)) {
@@ -316,6 +319,26 @@ final class Card {
     /// A read or summarized answer runs to several lines.
     static let maxLines = 10
 
+    /// Measure the entire prompt, including short lines separated by newlines. A long path can use spare
+    /// screen width when the space below the bar is short. Never offer approval for an ellipsis.
+    private func choiceSize() -> NSSize? {
+        guard let (screen, topY) = top(), let cell = text.cell else { return nil }
+        let room = topY - screen.visibleFrame.minY - 28 - 22 - extraBottom
+        let widest = floor(screen.visibleFrame.width) - 32
+        guard room > 0, widest >= minWidth else { return nil }
+        text.maximumNumberOfLines = 0
+        cell.truncatesLastVisibleLine = false
+        let inner = min(widest, max(maxW, minWidth)) - 32
+        func measure(_ width: CGFloat) -> NSSize? {
+            text.preferredMaxLayoutWidth = width
+            let size = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000))
+            guard ceil(size.height) <= room && ceil(size.width) <= width else { return nil }
+            return NSSize(width: ceil(size.width), height: ceil(size.height))
+        }
+        if let fit = measure(inner) { return fit }
+        return widest - 32 > inner ? measure(widest - 32) : nil
+    }
+
     /// Size for the text: wraps at the maximum width, at most `maxLines` lines (the last one ends in … when cut).
     private func size(_ s: String) -> NSSize {
         let inner = maxW - 32
@@ -344,7 +367,7 @@ final class Card {
     }
 
     func relayout() {
-        guard let (s, e) = current, panel.isVisible else { return }
+        guard let (s, e) = current, isShowing else { return }
         layout(s, error: e)
     }
 
@@ -353,7 +376,14 @@ final class Card {
         text.dragText = s
         text.textColor = error ? rgb(0xFF8A8A) : NSColor.white.withAlphaComponent(0.95)
         text.preferredMaxLayoutWidth = maxW - 32
-        let fit = size(s)
+        let fit: NSSize
+        if showsWholeText {
+            guard let whole = choiceSize() else { isCut = true; return }
+            fit = whole
+            isCut = false
+        } else {
+            fit = size(s)
+        }
         let w = grown ? maxW : max(fit.width + 32, minWidth), h = fit.height + 22 + extraBottom
         text.frame = NSRect(x: 16, y: 11 + extraBottom, width: fit.width + 1, height: fit.height)
         effect.frame = NSRect(x: 0, y: 0, width: w, height: h)
@@ -362,11 +392,12 @@ final class Card {
 
     /// `ends`: this is the whole of the text that grew on the card.
     func show(_ s: String, ttlMs: Double, error: Bool, ends: Bool = false) {
-        guard top() != nil else { log("card dropped: no screen"); return }
+        guard top() != nil else { isCut = showsWholeText; log("card dropped: no screen"); return }
         grown = grown && isShowing && ends
         text.cell?.setAccessibilityElement(true)
         current = (s, error)
         layout(s, error: error)
+        guard !isCut else { return }
         appear()
         let f = panel.frame
         log("card shown chars=\(s.count) at \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height)) ttl=\(Int(ttlMs))ms")
@@ -551,7 +582,20 @@ final class ChoiceCard: CardWithButtons {
     private(set) static var takesEsc = false
     func isUp(_ id: String) -> Bool { currentId == id }
     func isGone(_ id: String) -> Bool { currentId == nil && lastId == id }
-    func relayout() { if currentId != nil { card.relayout() } }
+    func relayout() {
+        guard let id = currentId else { return }
+        card.relayout()
+        if card.isCut { declineUnreadable(id) }
+    }
+
+    /// Hiding buttons would still leave the daemon listening for a spoken yes.
+    private func declineUnreadable(_ id: String) {
+        answer(id, false)
+        card.extraBottom = 0
+        card.minWidth = 0
+        card.show("Robin cancelled the request because it wouldn’t fit on this screen.", ttlMs: 6000, error: true)
+    }
+
     private var gen = 0
     private var shownAt = Date.distantPast
     private var keys = ChoiceKeys()
@@ -572,6 +616,7 @@ final class ChoiceCard: CardWithButtons {
         card.extraBottom = 42
         card.minWidth = 240
         card.hideAfterDrag = false
+        card.showsWholeText = true
         card.onPlaced = { [weak self] f in self?.placeButtons(f) }
     }
 
@@ -606,6 +651,7 @@ final class ChoiceCard: CardWithButtons {
         card.minWidth = max(input ? 360 : 240, row)
         // The card's own timer runs a little longer than ours, so ours always answers first.
         card.show(text, ttlMs: ttlMs + 1000, error: false)
+        if card.isCut { declineUnreadable(id); return }
         for p in [yp, np, inputPanel].compactMap({ $0 }) + optionPanels.map(\.0) {
             p.alphaValue = 0
             p.orderFrontRegardless()

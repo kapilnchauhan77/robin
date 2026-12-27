@@ -673,3 +673,5 @@ ts	id	event	commit	hash	note	result
 2026-12-27T01:13:41Z	instant-grammar	run	711ea4a	af777d0dfa31426c	exit 0, 135.3 s	holds
 2026-12-27T01:21:13Z	instant-grammar	mutate	711ea4a	af777d0dfa31426c	killed 2, survived 0, invalid 0. 2 planted of 12 possible, seed 1. Report in verify/mutation/instant-grammar.txt	killed 2 of 2
 2026-12-27T01:21:20Z	instant-grammar	sync	711ea4a	af777d0dfa31426c	Read the for-me courtesy in strip_courtesy and link: one trailing for me, only with a word left, address branch only. Run passes 28 tests, scoped mutation 349-360 and 422-431 (2 each) caught after one survivor was closed with a test.	holds
+2026-12-27T01:32:51Z	instant-grammar	run	bc834c9	f6a26b828b0b5d94	exit 0, 58.9 s	holds
+2026-12-27T01:35:35Z	instant-grammar	sync	bc834c9	f6a26b828b0b5d94	bc834c9 passed instant-grammar and preserved all 104 immediate reference routes. The fixed 200 scored 119, with the requested direct web search (#128) still counted as a disagreement. The 49 polite commands and four website forms all matched.	holds

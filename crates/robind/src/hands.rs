@@ -1360,6 +1360,8 @@ impl Task {
     }
     /// A dialog on the screen has a button that deletes or discards, which Cmd-D presses.
     fn discards(&self) -> bool {
+        #[cfg(test)]
+        tests::DISCARD_SCANS.with(|count| count.set(count.get() + 1));
         let all = self.screen.as_ref().map_or(&[][..], |s| &s.elements[..]);
         all.iter().any(|e| e.role == "AXButton" && safety::press_class(&target(e), "") == Some("delete") && self.target(e).refusal)
     }
@@ -2940,14 +2942,16 @@ impl Hands {
                 if let Some(id) = t.focus_id().filter(|_| on_focus(keys)) {
                     wire["into"] = json!(id);
                 }
-                class = safety::key_class(keys, t.focus(), t.discards());
+                let focused = t.focus();
+                let discards = safety::is_cmd_d(keys) && t.discards();
+                class = safety::key_class(keys, focused, discards);
                 activates = class.is_some() || matches!(keys.as_str(), "space" | "return" | "enter");
                 if class.is_none() {
-                    (class, asked) = t.focus().and_then(|f| safety::press_says(&f, &window)).map_or((None, None), |(c, text)| (Some(c), text));
+                    (class, asked) = focused.and_then(|f| safety::press_says(&f, &window)).map_or((None, None), |(c, text)| (Some(c), text));
                     // Only these press the button.
                     asked = asked.filter(|_| activates);
                 }
-                t.judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() }, app)
+                t.judge(&Check::Key { keys, focused, window: &window, app, discards }, app)
             }
             Action::Click { x, y, .. } => {
                 let (mut gx, mut gy) = if sc.image_b64.is_none() {
@@ -3671,6 +3675,10 @@ impl Hands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static DISCARD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn hands() -> Hands {
         Hands::new(AppIndex::from_entries(vec![AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes"))]))
@@ -6605,6 +6613,48 @@ mod tests {
         assert_eq!(look.1.picture, Some(crate::ipc::Picture::No), "a phrase needs the focus, not a picture");
         let then = h.on_screen(50.0, &bare_screen(&look.0, front, title, els));
         (first, then)
+    }
+
+    #[test]
+    fn quick_keys_scan_for_discard_only_when_the_shortcut_can_discard() {
+        use crate::grammar::Where;
+
+        let mut field = el("e1", "AXSearchField", "Search", 100.0, 100.0);
+        field.focused = true;
+        let window = vec![
+            field,
+            el("e2", "AXButton", "Nicht sichern", 400.0, 300.0),
+            el("e3", "AXButton", "Abbrechen", 250.0, 300.0),
+        ];
+        for (keys, scans, asks, into) in [
+            ("cmd+t", 0, false, None),
+            ("alt+ctrl+d", 0, false, None),
+            ("shift+space", 0, false, Some("e1")),
+            ("cmd+shift+d", 0, true, None),
+            ("cmd+d", 1, true, None),
+            ("command+alt+d", 1, true, None),
+            ("meta+ctrl+d", 1, true, None),
+        ] {
+            let mut h = hands();
+            DISCARD_SCANS.with(|count| count.set(0));
+            let (_, out) = quick_run(&mut h, quick_hook("press a shortcut", key(keys), Where::Anywhere, false), "Safari", "Save changes?", window.clone());
+            assert_eq!(waiting_card(&out).is_some(), asks, "{keys}");
+            if asks {
+                assert!(act(&out).is_none(), "{keys}");
+                let denied = h.on_hook(60.0, &Hook::Deny);
+                assert!(act(&denied).is_none(), "{keys}");
+                assert_eq!(task_rec(&denied).unwrap()["why"], "denied", "{keys}");
+            } else {
+                let (id, wire) = act(&out).expect("the shortcut goes through");
+                assert_eq!(wire["keys"], keys);
+                assert_eq!(wire["into"].as_str(), into);
+                assert_eq!(instant_target(&out), (Some(41), Some(209)));
+                let done = h.on_act_result(60.0, &id, true, None, None);
+                assert_eq!(task_rec(&done).unwrap()["ended"], "done", "{keys}");
+            }
+            assert!(h.take_jobs().is_empty(), "{keys}");
+            assert_eq!(DISCARD_SCANS.with(|count| count.get()), scans, "{keys}");
+        }
     }
 
     #[test]

@@ -1,0 +1,37 @@
+# made by 100x verify mutate
+# command: test_home=$(mktemp -d "${TMPDIR:-/tmp}/robin-keypress.XXXXXX") && trap 'rmdir "$test_home" 2>/dev/null || true' EXIT && export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" && HOME="$test_home" PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -p robind --lib -- quick_keys_scan_for_discard_only_when_the_shortcut_can_discard a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key what_goes_to_a_field_the_list_lacks instant_keys_on_a_canvas_need_accessibility_but_never_a_picture a_phrase_for_one_app_goes_by_the_look_and_not_by_the_cached_app a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request a_link_phrase_goes_through_the_check_of_a_model_line a_whole_phrase_pages_immediately_even_before_the_first_scroll
+# defect: crates/robind/src/hands.rs:2946 edit: Ordinary shortcuts scan the window for discard controls
+# exit: 101
+# digest: 5b2e9321b747ec8a
+FAIL  keypress-discard-scan. a planted defect made the check fail at crates/robind/src/hands.rs:2946: edit: Ordinary shortcuts scan the window for discard controls (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1m 23s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-keypress26/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 8 tests
+test hands::tests::a_link_phrase_goes_through_the_check_of_a_model_line ... ok
+test engine::tests::a_whole_phrase_pages_immediately_even_before_the_first_scroll ... ok
+test engine::tests::a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request ... ok
+test hands::tests::a_phrase_for_one_app_goes_by_the_look_and_not_by_the_cached_app ... ok
+test hands::tests::instant_keys_on_a_canvas_need_accessibility_but_never_a_picture ... ok
+test hands::tests::quick_keys_scan_for_discard_only_when_the_shortcut_can_discard ... FAILED
+test hands::tests::what_goes_to_a_field_the_list_lacks_names_it ... ok
+test hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key ... ok
+
+failures:
+
+---- hands::tests::quick_keys_scan_for_discard_only_when_the_shortcut_can_discard stdout ----
+
+thread 'hands::tests::quick_keys_scan_for_discard_only_when_the_shortcut_can_discard' (146668718) panicked at crates/robind/src/hands.rs:6656:13:
+assertion `left == right` failed: cmd+t
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::quick_keys_scan_for_discard_only_when_the_shortcut_can_discard
+
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 1696 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

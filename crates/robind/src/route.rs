@@ -353,12 +353,40 @@ fn code_verb(w: &[&str]) -> bool {
 
 const INTERROGATIVES: &[&str] = &["what", "whats", "why", "how", "when", "where", "which", "who", "whose", "is", "are", "was", "were", "does", "do", "did", "has", "will", "should"];
 
-const HERE_PHRASES: &[&str] = &[
-    "do it here", "do this here", "do that here", "do them here", "handle it here", "handle this here", "keep it here", "keep this here", "keep it local",
-    "keep this local", "do it locally", "do it on this mac", "do it on my mac", "do it on screen", "do it yourself", "on this mac",
-    "dont ask my dot", "dont ask the dot", "dont send it to my dot", "dont send this to my dot", "dont use my dot", "dont give it to my dot",
-    "dont hand it to my dot", "not with my dot", "not my dot", "without my dot", "not on my dot", "no dot", "not codex", "dont ask codex",
-    "dont use codex", "without codex",
+// List order takes precedence when the request contains more than one phrase.
+const HERE_PHRASES: &[&[&str]] = &[
+    &["do", "it", "here"],
+    &["do", "this", "here"],
+    &["do", "that", "here"],
+    &["do", "them", "here"],
+    &["handle", "it", "here"],
+    &["handle", "this", "here"],
+    &["keep", "it", "here"],
+    &["keep", "this", "here"],
+    &["keep", "it", "local"],
+    &["keep", "this", "local"],
+    &["do", "it", "locally"],
+    &["do", "it", "on", "this", "mac"],
+    &["do", "it", "on", "my", "mac"],
+    &["do", "it", "on", "screen"],
+    &["do", "it", "yourself"],
+    &["on", "this", "mac"],
+    &["dont", "ask", "my", "dot"],
+    &["dont", "ask", "the", "dot"],
+    &["dont", "send", "it", "to", "my", "dot"],
+    &["dont", "send", "this", "to", "my", "dot"],
+    &["dont", "use", "my", "dot"],
+    &["dont", "give", "it", "to", "my", "dot"],
+    &["dont", "hand", "it", "to", "my", "dot"],
+    &["not", "with", "my", "dot"],
+    &["not", "my", "dot"],
+    &["without", "my", "dot"],
+    &["not", "on", "my", "dot"],
+    &["no", "dot"],
+    &["not", "codex"],
+    &["dont", "ask", "codex"],
+    &["dont", "use", "codex"],
+    &["without", "codex"],
 ];
 
 fn find(w: &[&str], needle: &[&str]) -> Option<usize> {
@@ -391,14 +419,17 @@ fn decide_with_planner(goal: &str, front_app: &str, projects: &[String], trust: 
     }
 
     // Rule 1: the user names the place.
-    let joined = format!(" {} ", w.join(" "));
-    if let Some(p) = HERE_PHRASES.iter().find(|p| joined.contains(&format!(" {p} "))) {
-        // The phrase goes, so that the planner is asked for the task and not told where it runs.
-        let p: Vec<&str> = p.split(' ').collect();
-        let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
-        let kept = match find(&norms, &p).filter(|_| matches!(p[0], "do" | "handle" | "keep")) {
-            Some(i) => toks.iter().enumerate().filter(|(j, _)| *j < i || *j >= i + p.len()).map(|(_, t)| t.raw.as_str()).collect::<Vec<_>>().join(" "),
-            None => whole.clone(),
+    if let Some(phrase) = HERE_PHRASES.iter().copied().find(|p| find(w, p).is_some()) {
+        // Remove only do/handle/keep instructions that are contiguous in the original tokens.
+        let remove_at = if matches!(phrase[0], "do" | "handle" | "keep") {
+            let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+            find(&norms, phrase)
+        } else {
+            None
+        };
+        let kept = match remove_at {
+            Some(i) => toks.iter().enumerate().filter(|(j, _)| *j < i || *j >= i + phrase.len()).map(|(_, t)| t.raw.as_str()).collect::<Vec<_>>().join(" "),
+            None => whole,
         };
         return here(true, kept.trim().trim_end_matches([',', ';']).trim().to_string());
     }
@@ -1076,6 +1107,42 @@ mod tests {
         assert_eq!((d.route.clone(), d.words.as_str()), (DOT4, "Every Monday, send Sam's files to Dana."));
         let d = decide("  Ask my dot to Send the Q3 report  ", "Safari", &projects(), Trust::User);
         assert_eq!(d.words, "Send the Q3 report");
+    }
+
+    #[test]
+    fn route_cost_local_phrases_keep_list_order_and_raw_spelling() {
+        let d = decide("Keep This Local, Review Orion; HANDLE It Here", "Safari", &[], Trust::User);
+        assert_eq!((d.route, d.words.as_str(), d.named), (Route::Here, "Keep This Local, Review Orion", true));
+
+        // Punctuation-only tokens can be skipped for recognition, but still occupy a raw token.
+        let goal = "Review Orion; Do ... It Here";
+        let d = decide(goal, "Safari", &[], Trust::User);
+        assert_eq!((d.route, d.words.as_str(), d.named), (Route::Here, goal, true));
+    }
+
+    #[test]
+    fn route_cost_local_phrase_close_miss_keeps_the_named_destination() {
+        let d = decide("Ask the Dot to Keep It Locally", "Safari", &[], Trust::User);
+        assert_eq!((d.route, d.words.as_str(), d.named), (Route::Dot { rule: 1 }, "Keep It Locally", true));
+    }
+
+    #[test]
+    fn route_cost_negative_handoff_stays_local_with_its_words() {
+        let d = decide("Ask the Dot to Review  Orion, but DON'T Use Codex;", "Safari", &[], Trust::User);
+        assert_eq!((d.route, d.words.as_str(), d.named), (Route::Here, "Ask the Dot to Review  Orion, but DON'T Use Codex", true));
+    }
+
+    #[test]
+    fn route_cost_local_phrases_respect_quotes_and_payload_boundaries() {
+        let projects = ["orion".into()];
+        for goal in [
+            "Review Orion, \"Keep It Here\"",
+            "Review Orion, saying KEEP It Local",
+            "Review Orion, do THAT Here",
+        ] {
+            let d = decide(goal, "Safari", &projects, Trust::User);
+            assert_eq!((d.route, d.words.as_str(), d.named), (Route::Codex { project: "orion".into(), rule: 3 }, goal, false));
+        }
     }
 
     // MARK: models by voice

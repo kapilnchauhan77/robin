@@ -1236,3 +1236,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T21:05:43Z	json-note-flow	run	3e3f9a8	1816994884bfaed3	exit 1, 54.9 s	broken
 2026-12-27T21:07:08Z	json-note-flow	run	3e3f9a8	1816994884bfaed3	exit 0, 1.9 s	holds
 2026-12-27T21:08:24Z	json-note-flow	mutate	3e3f9a8	1816994884bfaed3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/json-note-flow.txt	killed 3 of 3
+2026-12-27T21:16:15Z	route-cost-local	add	9cb7559	c8a3c91161ad04f5	Keep exact local instruction precedence and raw spelling, including quoting and payload boundaries, and never remove a negative handoff instruction.	unchecked
+2026-12-27T21:16:18Z	route-cost-local	run	9cb7559	c8a3c91161ad04f5	exit 0, 47.1 s	holds
+2026-12-27T21:19:53Z	route-cost-local	mutate	9cb7559	c8a3c91161ad04f5	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/route-cost-local.txt	killed 4 of 4

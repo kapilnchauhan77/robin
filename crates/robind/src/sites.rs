@@ -50,11 +50,19 @@ const FILE_ENDINGS: &[&str] = &["md", "sh", "py", "rs", "ai", "app", "in", "zip"
 
 /// The user's own way of saying a symbol.
 fn spoken_symbol(w: &str) -> Option<&'static str> {
-    match w.to_lowercase().as_str() {
-        "dot" => Some("."),
-        "slash" => Some("/"),
-        "colon" => Some(":"),
-        _ => None,
+    let lower;
+    let word = if w.is_ascii() { w } else {
+        lower = w.to_lowercase();
+        &lower
+    };
+    if word.eq_ignore_ascii_case("dot") {
+        Some(".")
+    } else if word.eq_ignore_ascii_case("slash") {
+        Some("/")
+    } else if word.eq_ignore_ascii_case("colon") {
+        Some(":")
+    } else {
+        None
     }
 }
 
@@ -68,26 +76,37 @@ fn label_ok(l: &str) -> bool {
 /// a word that can be a file name ("notes.md", "build.sh"), another scheme, a name that hides its owner, a doubtful
 /// spelling. The planner and the safety check see those.
 pub fn address(words: &str) -> Option<String> {
+    use std::borrow::Cow;
+
     let w = words.trim().trim_end_matches(['.', ',', '!', '?', ';']);
     if w.is_empty() || w.len() > 2000 {
         return None;
     }
     // "github dot com slash newest": words and the symbols between them, nothing else.
-    let toks: Vec<&str> = w.split_whitespace().collect();
-    if toks.len().is_multiple_of(2) || toks.iter().enumerate().any(|(i, t)| spoken_symbol(t).is_some() != (i % 2 == 1)) {
+    let mut tokens = w.split_whitespace();
+    let first = tokens.next()?;
+    if spoken_symbol(first).is_some() {
         return None;
     }
-    let s: String = toks.iter().map(|t| spoken_symbol(t).unwrap_or(t)).collect();
-    if !s.is_ascii() || s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"' | '`' | '{' | '}' | '|' | '^')) {
-        return None;
-    }
-    let (explicit, rest) = match s.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme.to_lowercase()), rest),
-        None => (None, s.as_str()),
+    let spelling = if tokens.clone().next().is_none() {
+        Cow::Borrowed(first)
+    } else {
+        while let Some(symbol) = tokens.next() {
+            if spoken_symbol(symbol).is_none() || spoken_symbol(tokens.next()?).is_some() {
+                return None;
+            }
+        }
+        Cow::Owned(w.split_whitespace().map(|t| spoken_symbol(t).unwrap_or(t)).collect::<String>())
     };
-    if explicit.as_deref().is_some_and(|x| x != "http" && x != "https") {
+    if spelling.bytes().any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^')) {
         return None;
     }
+    let (explicit_https, rest) = match spelling.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
+        Some(_) => return None,
+        None => (false, spelling.as_ref()),
+    };
     let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(cut);
     if authority.contains('@') {
@@ -102,30 +121,31 @@ pub fn address(words: &str) -> Option<String> {
             return None;
         }
     }
-    let host = host.to_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    if host.len() > 253 || !labels.iter().all(|l| label_ok(l)) {
+    if host.len() > 253 {
         return None;
     }
-    let last = labels[labels.len() - 1];
+    let port_suffix = &authority[host.len()..];
+    let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    };
+    let mut labels = host.rsplit('.');
+    let last = labels.next()?;
+    if !label_ok(last) || !labels.clone().all(label_ok) {
+        return None;
+    }
     if last.bytes().all(|b| b.is_ascii_digit()) {
         // An IPv4 address: four numbers up to 255, written as people write them.
-        let n: Vec<u32> = labels.iter().map(|l| if l.len() > 1 && l.starts_with('0') { None } else { l.parse().ok() }).collect::<Option<_>>()?;
-        if n.len() != 4 || n.iter().any(|&x| x > 255) {
-            return None;
-        }
+        host.parse::<std::net::Ipv4Addr>().ok()?;
     } else if host != "localhost" && !host.ends_with(".local") {
-        let site = known_host(&host);
-        if labels.len() < 2 || !(ENDINGS.contains(&last) || FILE_ENDINGS.contains(&last) && site) {
+        if labels.next().is_none() || !(ENDINGS.contains(&last) || FILE_ENDINGS.contains(&last) && known_host(&host)) {
             return None;
         }
-    }
-    if !(tail.is_empty() || tail.starts_with(['/', '?', '#'])) {
-        return None;
     }
     // Plain http only where it cannot be read on the way: this Mac and the private network.
-    let scheme = if explicit.as_deref() == Some("https") || !crate::hands::private_host(&host) { "https" } else { "http" };
-    Some(format!("{scheme}://{host}{}{tail}", port.map(|p| format!(":{p}")).unwrap_or_default()))
+    let scheme = if explicit_https || !crate::hands::private_host(&host) { "https" } else { "http" };
+    Some(format!("{scheme}://{host}{port_suffix}{tail}"))
 }
 
 /// The host of [`search_url`].
@@ -233,6 +253,43 @@ mod tests {
         // More words than the address: a sentence, not a link.
         for words in ["github.com and read the issues", "the github.com website please now", "github dot com for me", "open github.com"] {
             assert_eq!(address(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn words_cost_address_preserves_authority_and_tail_rules() {
+        let cases = [
+            ("WWW.WWW.Linear.APP:00443/Board?View=Ab#Top", Some("https://www.www.linear.app:00443/Board?View=Ab#Top")),
+            ("hTtPs://Printer.LOCAL#Top", Some("https://printer.local#Top")),
+            ("HtTp://LOCALHOST?View=Ab", Some("http://localhost?View=Ab")),
+            ("192.168.001.2", None),
+            ("XN--demo.org", None),
+            ("sub.perplexity.ai/Board", None),
+            ("linear.app:65536", None),
+        ];
+        for (id, (words, expected)) in cases.into_iter().enumerate() {
+            assert!(address(words).as_deref() == expected, "case {id}");
+        }
+    }
+
+    #[test]
+    fn words_cost_instant_link_checks_spoken_symbol_positions() {
+        use crate::grammar::{Instant, instant};
+
+        let cases = [
+            ("go to Linear\u{a0}DOT app sLaSh Board?View=Ab#Top", Some("https://linear.app/Board?View=Ab#Top")),
+            ("go to linear dot app slash DOT", None),
+            ("go to linear dot app slash", None),
+            ("go to linear dot app ſlash Board", None),
+        ];
+        for (id, (words, expected)) in cases.into_iter().enumerate() {
+            let action = instant(words);
+            let matched = match (action, expected) {
+                (Some(Instant::Url { url }), Some(expected)) => url == expected,
+                (None, None) => true,
+                _ => false,
+            };
+            assert!(matched, "case {id}");
         }
     }
 

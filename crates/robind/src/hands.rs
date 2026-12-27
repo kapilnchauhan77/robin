@@ -412,14 +412,27 @@ pub fn task_goal(cmd: &str, named: bool) -> Option<String> {
 /// The goal in the user's own spelling ("rename draft.txt to final.txt", not "rename drafttxt to finaltxt"):
 /// the raw words of `text` that normalise to `goal`. Falls back to `goal`.
 pub fn raw_goal(text: &str, goal: &str) -> String {
-    let raw: Vec<&str> = text.split_whitespace().filter(|w| !normalize(w).is_empty()).collect();
-    let norm: Vec<String> = raw.iter().map(|w| normalize(w)).collect();
-    let g: Vec<&str> = goal.split_whitespace().collect();
-    let found = (0..=norm.len().saturating_sub(g.len())).rev().find(|&p| norm.len() >= g.len() && norm[p..p + g.len()].iter().zip(&g).all(|(a, b)| a == b));
-    match found {
-        Some(p) if !g.is_empty() => raw[p..p + g.len()].join(" ").trim_end_matches(['.', '?', '!', ',', ';']).to_string(),
-        _ => goal.to_string(),
+    let goal_words: Vec<&str> = goal.split_whitespace().collect();
+    if goal_words.is_empty() {
+        return goal.to_string();
     }
+    let words: Vec<_> = text.split_whitespace().filter_map(|raw| {
+        let norm = normalize(raw);
+        (!norm.is_empty()).then_some((raw, norm))
+    }).collect();
+    let Some(start) = words.windows(goal_words.len()).rposition(|window| {
+        window.iter().zip(&goal_words).all(|((_, norm), goal_word)| norm.as_str() == *goal_word)
+    }) else { return goal.to_string() };
+
+    let mut result = String::with_capacity(goal.len());
+    for (raw, _) in &words[start..start + goal_words.len()] {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(raw);
+    }
+    result.truncate(result.trim_end_matches(['.', '?', '!', ',', ';']).len());
+    result
 }
 
 /// A short reply while a task waits for an OK, is paused, or runs. `cmd`: normalised words after any wake word. An
@@ -4829,6 +4842,25 @@ mod tests {
         assert_eq!(raw_goal("Robin, search for Robin songs.", "search for robin songs"), "search for Robin songs");
         assert_eq!(raw_goal("Robin, type hello please", "type hello"), "type hello");
         assert_eq!(raw_goal("garbled", "type hello"), "type hello");
+    }
+
+    #[test]
+    fn words_cost_goal_recovers_the_last_matching_words() {
+        let cases = [
+            ("open Café.app then OPEN\t...\u{a0}CAFE\u{301}.APP later", "open café", "OPEN CAFE\u{301}.APP"),
+            ("copy Re-Port,\t!?\nNow?!; later", "copy report now", "copy Re-Port, Now"),
+            ("copy the report", "  copy\treport  ", "  copy\treport  "),
+            ("copy the report", " \t ", " \t "),
+        ];
+        for (id, (text, goal, expected)) in cases.into_iter().enumerate() {
+            assert!(raw_goal(text, goal) == expected, "case {id}");
+        }
+    }
+
+    #[test]
+    fn words_cost_answer_returns_the_original_reply_spelling() {
+        let reply = answer_text("Robin, Team Blue or TEAM ... Blue?!", "team blue");
+        assert!(reply.as_deref() == Some("TEAM Blue"), "reply spelling");
     }
 
     #[test]

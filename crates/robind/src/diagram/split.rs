@@ -92,6 +92,9 @@ struct Open {
 pub struct Splitter {
     open: Option<Open>,
     number: i64,
+    /// A held final consumes its app id even if it is refused.
+    held_id: Option<i64>,
+    held_end: Option<f64>,
     /// Words used that the last final did not have, and when it came.
     left: Option<(Vec<String>, f64)>,
     /// The utterance that was open when the connection went away, and its words used.
@@ -756,14 +759,39 @@ fn order_from(text: &str, all: &[(usize, usize)], i: usize, (kind, start, skip):
     at(end, if over { State::Over } else { open })
 }
 
+const HELD_FRESH_MS: f64 = 3000.0;
+
 impl Splitter {
     fn new_number(&mut self) -> i64 {
         self.number += 1;
         self.number
     }
 
+    /// One final from the physical talk key. It shares app ordering with normal speech but never splits.
+    pub fn held_final(&mut self, now: f64, after: f64, t: Transcript) -> Option<Part> {
+        if !t.is_final || t.utterance <= 0 || self.held_id.is_some_and(|id| t.utterance <= id)
+            || self.open.as_ref().is_some_and(|o| t.utterance <= o.id)
+        {
+            return None;
+        }
+        self.held_id = Some(t.utterance);
+        let end = t.t_speech_end?;
+        // Like the echo check, use milliseconds since the Unix epoch. Both timestamps must be current.
+        if !(end > after && end <= t.t_heard && t.t_heard <= now && now - end <= HELD_FRESH_MS)
+            || self.held_end.is_some_and(|previous| end <= previous)
+            || t.speaking || !t.text.chars().any(char::is_alphanumeric)
+        {
+            return None;
+        }
+        self.held_end = Some(end);
+        self.open = None;
+        self.left = None;
+        self.resume = None;
+        Some(Part { t: Transcript { utterance: self.new_number(), ..t }, cut: false, goes_on: false })
+    }
+
     pub fn on_transcript(&mut self, now: f64, t: &Transcript, view: View) -> Vec<Part> {
-        if self.open.as_ref().is_some_and(|o| t.utterance < o.id) {
+        if self.held_id.is_some_and(|id| t.utterance <= id) || self.open.as_ref().is_some_and(|o| t.utterance < o.id) {
             return Vec::new();
         }
         let mut parts = Vec::new();
@@ -1002,6 +1030,8 @@ impl Splitter {
     /// The app connected again or went away. The drawing takes all it heard so far, so if the app goes on with the same
     /// utterance only what comes after counts. An order that was not over is heard again, and the talk before it is not.
     pub fn reset(&mut self) -> Vec<Part> {
+        self.held_id = None;
+        self.held_end = None;
         self.left = None;
         let Some(mut o) = self.open.take() else { return Vec::new() };
         let held = Self::free(&mut o);

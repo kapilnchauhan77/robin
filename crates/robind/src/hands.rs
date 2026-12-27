@@ -2381,6 +2381,13 @@ impl Hands {
         }
     }
 
+    /// A nudge can defer a pause until the action in flight finishes, while the public mode is still Running.
+    pub fn nudge_blocks_held(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| {
+            t.pause_after_act.is_some() || matches!(t.phase, Phase::Paused { .. } | Phase::Approve { .. } | Phase::Ask { .. })
+        })
+    }
+
     /// The task still waits for this model answer (the daemon aborts a turn nobody waits for).
     pub fn wants(&self, id: &str, attempt: u32) -> bool {
         self.task.as_ref().is_some_and(|t| t.id == id && t.attempt == attempt && (matches!(t.phase, Phase::Plan) || t.run.as_ref().is_some_and(lines::Run::streaming)))
@@ -4859,6 +4866,22 @@ mod tests {
         let c = cap(&h.tick(200.0 + STEP_WAIT_MS));
         h.on_screen(1000.0, &screen(&c, std_els()));
         h.take_jobs().pop().unwrap()
+    }
+
+    #[test]
+    fn a_nudge_blocks_older_held_speech_as_soon_as_it_queues_a_pause() {
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let (id, _) = act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+        assert!(!h.nudge_blocks_held());
+
+        h.on_user_input(200.0, "pointer", None);
+        assert_eq!(h.mode(), Mode::Running);
+        assert!(h.nudge_blocks_held());
+
+        h.on_act_result(300.0, &id, true, None, None);
+        assert_eq!(h.mode(), Mode::Paused);
+        assert!(h.nudge_blocks_held());
     }
 
     #[test]

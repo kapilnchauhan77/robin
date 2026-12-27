@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: rtk bypass cargo test --locked --offline -p robind --lib held_transcript_uses_spoken_rules_without_leaving_attention && rtk bypass cargo test --locked --offline -p robind --test smoke held_transcript_is_one_spoken_order_on_bare_ipc
+# defect: crates/robind/src/engine.rs:1157 edit: A held final without a separate listen frame loses attention.
+# exit: 101
+# digest: b3772c1c026f9bd2
+FAIL  held-transcript. a planted defect made the check fail at crates/robind/src/engine.rs:1157: edit: A held final without a separate listen frame loses attention. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1m 03s
+     Running unittests src/lib.rs (/private/tmp/robin-swift27.kLRvFHW3/rust-checks/held-tests/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 1 test
+
+thread 'engine::tests::held_transcript_uses_spoken_rules_without_leaving_attention' (152275112) panicked at crates/robind/src/engine.rs:3022:9:
+assertion failed: matches!(hands_hooks(&outs).as_slice(),
+    [Hook::Quick { goal, speech_end: Some(900.0), .. }] if goal == "New tab")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test engine::tests::held_transcript_uses_spoken_rules_without_leaving_attention ... FAILED
+
+failures:
+
+failures:
+    engine::tests::held_transcript_uses_spoken_rules_without_leaving_attention
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1738 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -832,3 +832,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T03:30:27Z	risk-words-languages	sync	794af0e	447bed2c78c235fc	Reviewed the Dutch forwarding class, narrow Hindi dismissal, and the existing English and multilingual checks. The former Hindi misclassification still fails the check when planted.	holds
 2026-12-27T03:30:28Z	risk-words-static-index	sync	794af0e	d03c277c0e2c4825	Reviewed the dictionary changes. Every generated bucket still matches direct construction and the first Sidebar lookup still tokenizes only the label.	holds
 2026-12-27T03:30:28Z	risk-label-hindi-dismissal	sync	794af0e	948883e4a0408bb4	Reviewed the refusal and quit-check boundaries. The scoped test catches clipped-context misclassification and the restored quit override.	holds
+2026-12-27T03:47:42Z	c2-live-brain-switch	add	051162f	7b9b6d27c1158f06	With both fake providers ready, a live helper saves the Codex pick during a Claude drawing without confirmation or restart. The drawing remains active until the stop transcript returns Robin to idle. Codex answers the next question.	unchecked
+2026-12-27T03:47:42Z	c2-live-brain-switch	run	051162f	7b9b6d27c1158f06	exit 0, 116.8 s	holds
+2026-12-27T03:54:05Z	c2-live-brain-switch	mutate	051162f	7b9b6d27c1158f06	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/c2-live-brain-switch.txt	killed 1 of 1

@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "        t.ln.clear_deferred_done();\n",
+    "replace": "",
+    "why": "Allow an earlier completion claim to survive a user steer"
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "&& edit.place == place",
+    "replace": "&& (edit.place == place || true)",
+    "why": "Accept an edit from a different composer window"
+  }
+]

@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: set -o pipefail;set -e;export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cache/robin-build/offline-26" RUSTUP_HOME="$HOME/.rustup";export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 SLOT_DIR="$HOME/.cache/slots";reply_home=$(mktemp -d);trap 'rmdir "$reply_home" 2>/dev/null || true' EXIT;export HOME="$reply_home" ROBIN_SECURITY="${ROBIN_SECURITY:-$reply_home/no-provider-store}";slot rtk bypass cargo test --locked --offline -q -p robind --lib -- pending_reply a_done_deferred a_deferred_done after_the_doubt a_done_after_an_approved_send_press a_send_press_the_app_could_not an_unrelated_step_or_new_words a_new_request_after_an_unsure i2_after_a_type a_steer_withdraws 2>&1 | tee "${REPLY_DRAFT_TEST_LOG:-/dev/null}"
+# defect: crates/robind/src/hands.rs:2537 edit: Allow an earlier completion claim to survive a user steer
+# exit: 101
+# digest: 2437e338308177af
+FAIL  pending-reply-completion. a planted defect made the check fail at crates/robind/src/hands.rs:2537: edit: Allow an earlier completion claim to survive a user steer (exit 101)
+warning: method `clear_deferred_done` is never used
+   --> crates/robind/src/hands/lines.rs:240:19
+    |
+239 | impl State {
+    | ---------- method in this implementation
+240 |     pub(super) fn clear_deferred_done(&mut self) {
+    |                   ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 18 tests
+.......... 10/18
+hands::lines::tests::pending_reply_uses_the_new_goal_after_the_user_steers --- FAILED
+.......
+failures:
+
+---- hands::lines::tests::pending_reply_uses_the_new_goal_after_the_user_steers stdout ----
+
+thread 'hands::lines::tests::pending_reply_uses_the_new_goal_after_the_user_steers' (144252887) panicked at crates/robind/src/hands/lines.rs:2547:9:
+the previous goal's completion is stale
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::pending_reply_uses_the_new_goal_after_the_user_steers
+
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 1686 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p robind --lib`

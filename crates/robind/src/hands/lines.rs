@@ -237,6 +237,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn clear_deferred_done(&mut self) {
+        self.proof = None;
+    }
+
     pub(super) fn new(on: bool, goal: &str, shortcut: Option<String>) -> Self {
         State {
             on,
@@ -334,7 +338,7 @@ pub(super) struct Place {
 }
 
 /// What the screen shows as the front. The top layer is that of a dialog or sheet, a popover or a menu when one is there.
-fn place_of(sc: &Screen) -> Place {
+pub(super) fn place_of(sc: &Screen) -> Place {
     let rank = |l: Layer| match l {
         Layer::Dialog | Layer::Sheet => 3,
         Layer::Popover => 2,
@@ -1777,6 +1781,9 @@ impl Hands {
                         return self.look(now, out);
                     }
                 }
+                if self.check_draft_done(now, out) {
+                    return;
+                }
                 return self.finish_done(now, text, out);
             }
             let clean = run.results.iter().all(|(_, d)| *d == Did::Ok) && !run.ok_card && !run.data && run.queue.is_empty();
@@ -1794,6 +1801,19 @@ impl Hands {
             None => "Done.".to_string(),
         };
         self.end(now, "done", "done", Some((&say, false)), out);
+    }
+
+    pub(super) fn replan_draft(&mut self, now: f64, note: &str, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        t.ln.note = Some(note.into());
+        if self.cfg.images && self.cfg.screenshots != Screenshots::Never
+            && t.screen.as_ref().and_then(|sc| sc.image_b64.as_deref()).is_none_or(str::is_empty)
+        {
+            t.ln.picture = true;
+            self.look(now, out);
+        } else {
+            self.start_batch(now, out);
+        }
     }
 
     /// A look came in. When a `done` waits, the look proves it, or the model gets one more turn (2.5).
@@ -1818,10 +1838,14 @@ impl Hands {
         let sc = sc.unwrap_or_default();
         let new_dialog = has_dialog(&sc) && !dialog_before;
         let proven = proof.clean && !new_dialog && proof.effect.as_ref().is_some_and(|e| proves(e, &sc, t));
+        if self.check_draft_done(now, out) {
+            return;
+        }
         let _ = proof.ran;
         if proven {
             return self.finish_done(now, proof.text, out);
         }
+        let t = self.task.as_mut().unwrap();
         // 3. A second `done` without proof ends the task.
         if t.ln.claims >= 1 {
             return self.end(now, "failed", "unproven", Some((ERR_UNSURE, true)), out);
@@ -2342,6 +2366,188 @@ mod tests {
 
     fn result(h: &mut Hands, now: f64, id: &str, a: Option<After>) -> Vec<Out> {
         h.on_act_done(now, id, true, None, None, a.as_ref())
+    }
+
+    fn fill_reply(h: &mut Hands, goal: &str, inline_done: Option<&str>) -> (Screen, Vec<Out>) {
+        fill_reply_field(h, goal, inline_done, ("AXTextArea", "Body"), |_, _| {})
+    }
+
+    fn fill_reply_field(h: &mut Hands, goal: &str, inline_done: Option<&str>, (role, label): (&str, &str), before_look: impl FnOnce(&mut Hands, &mut Screen)) -> (Screen, Vec<Out>) {
+        let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Default::default() });
+        let mut field = el("e9", role, label, 100.0, 100.0);
+        field.focused = true;
+        let mut fields = vec![field, el("e10", "AXButton", "Send", 500.0, 10.0)];
+        if label != "Body" {
+            fields.push(el("e11", "AXTextArea", "Body", 100.0, 200.0));
+        }
+        let mut sc = screen(&cap(&start).unwrap().0, "Mail", fields);
+        sc.window_title = Some("Re: Meeting".into());
+        h.on_screen(1050.0, &sc);
+        let job = h.take_jobs().remove(0);
+        let out = if h.format() == Format::Lines {
+            let mut answer = "type robin \"Friday at 10 works\"\n".to_string();
+            if let Some(say) = inline_done {
+                answer += &format!("done \"{say}\"\n");
+            }
+            write(h, 1100.0, &job, &answer, 100)
+        } else {
+            h.on_model_done(1100.0, &job.id, job.attempt, Ok(r#"{"action":{"kind":"type","text":"Friday at 10 works","src":"robin"}}"#.into()))
+        };
+        let actions = acts(&out);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].1["kind"], "type");
+        let mut out = result(h, 1200.0, &actions[0].0, Some(after("Mail", "Re: Meeting")));
+        if h.format() == Format::Lines {
+            out.extend(end_stream(h, 1210.0, &job));
+        } else {
+            out.extend(h.tick(1200.0 + STEP_WAIT_MS));
+        }
+        sc.id = cap(&out).expect("look after typing").0;
+        sc.elements[0].value = Some("Friday at 10 works".into());
+        sc.elements[0].value_len = 18;
+        before_look(h, &mut sc);
+        let out = h.on_screen(1500.0, &sc);
+        (sc, out)
+    }
+
+    fn answer_reply(h: &mut Hands, lines: &str, json: &str) -> Vec<Out> {
+        let job = h.take_jobs().pop().expect("a planner turn");
+        if h.format() == Format::Lines {
+            let mut out = write(h, 1600.0, &job, lines, 100);
+            out.extend(end_stream(h, 1610.0, &job));
+            out
+        } else {
+            h.on_model_done(1610.0, &job.id, job.attempt, Ok(json.into()))
+        }
+    }
+
+    #[test]
+    fn pending_reply_continues_to_approval_after_inline_done() {
+        let mut h = hands();
+        let (mut sc, out) = fill_reply(&mut h, "reply to Dana's last email in Mail and say I'll be there on Friday at 10", Some("Sent."));
+        assert!(card(&out).is_none(), "typing the draft did not send the reply");
+        if let Some((id, _)) = cap(&out) {
+            sc.id = id;
+            h.on_screen(1550.0, &sc);
+        }
+        let out = answer_reply(&mut h, "click e10\n", "");
+        let (id, text) = choice(&out).expect("the usual approval card");
+        assert!(text.contains("Send") && acts(&out).is_empty());
+        let out = h.on_choice(1700.0, &id, false, None);
+        assert!(acts(&out).is_empty() && h.take_jobs().is_empty());
+        assert_eq!(h.mode(), Mode::Idle);
+    }
+
+    #[test]
+    fn pending_reply_stops_after_a_second_bare_done() {
+        for (format, goal) in [
+            (Format::Lines, "open Mail and reply to Alice"),
+            (Format::Json, "fix the typo and send it"),
+            (Format::Json, "reply with \"Don't send it until Thursday\""),
+        ] {
+            let mut h = hands();
+            h.set_format(format);
+            let (mut sc, out) = fill_reply(&mut h, goal, None);
+            assert!(card(&out).is_none());
+            let out = answer_reply(&mut h, "done\n", r#"{"done":true}"#);
+            assert!(card(&out).is_none() && acts(&out).is_empty(), "{format:?}");
+            if let Some((id, _)) = cap(&out) {
+                sc.id = id;
+                h.on_screen(1650.0, &sc);
+            }
+            if format == Format::Lines {
+                let out = answer_reply(&mut h, "look\n", "");
+                sc.id = cap(&out).expect("fresh look before the next claim").0;
+                sc.window = Some(4412);
+                sc.elements.clear();
+                h.on_screen(1660.0, &sc);
+            }
+            let out = answer_reply(&mut h, "done \"Sent.\"\n", r#"{"done":true,"say":"Sent."}"#);
+            assert_eq!(card(&out).as_deref(), Some(ERR_UNSURE), "{format:?}");
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            assert_eq!(h.mode(), Mode::Idle);
+        }
+    }
+
+    #[test]
+    fn pending_reply_draft_only_and_edit_goals_can_finish() {
+        let mut h = hands();
+        let (_, out) = fill_reply(&mut h, "draft a reply with \"Please send it\"", Some("Draft ready."));
+        assert_eq!(card(&out).as_deref(), Some("Draft ready."));
+        assert!(h.take_jobs().is_empty() && acts(&out).is_empty() && choice(&out).is_none());
+
+        for goal in [
+            "edit the reply to say 'Send the report'",
+            "reply to the organizers' email with \"Thursday works\" but do not send it",
+            "reply to this email, keep it in drafts",
+            "reply later",
+            "send the reply tomorrow",
+            "email subject: change it to Q4",
+            "fix the typo and add 'send it'",
+        ] {
+            let mut h = hands();
+            let (_, out) = fill_reply(&mut h, goal, None);
+            assert!(card(&out).is_none());
+            let out = answer_reply(&mut h, "done \"Draft ready.\"\n", "");
+            assert_eq!(card(&out).as_deref(), Some("Draft ready."), "{goal}");
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+        }
+    }
+
+    #[test]
+    fn pending_reply_requires_an_edit_in_the_body() {
+        type Change = fn(&mut Hands, &mut Screen);
+        let cases: [(&str, (&str, &str), Change); 7] = [
+            ("recipient", ("AXTextField", "To"), |_, _| {}),
+            ("subject", ("AXTextField", "Subject"), |_, _| {}),
+            ("unrelated field", ("AXTextArea", "Notes"), |_, _| {}),
+            ("different window", ("AXTextArea", "Body"), |_, sc| sc.window = Some(4412)),
+            ("send link", ("AXTextArea", "Body"), |_, sc| sc.elements[1].role = "AXLink".into()),
+            ("body cleared", ("AXTextArea", "Body"), |_, sc| sc.elements[0].value = None),
+            ("body replaced", ("AXTextArea", "Body"), |_, sc| sc.elements[0].value = Some("Different text".into())),
+        ];
+        for format in [Format::Lines, Format::Json] {
+            for (case, field, after_edit) in cases {
+                let mut h = hands();
+                h.set_format(format);
+                let (_, out) = fill_reply_field(&mut h, "reply to this email", None, field, after_edit);
+                assert!(card(&out).is_none());
+                let out = answer_reply(&mut h, "done \"Field updated.\"\n", r#"{"done":true,"say":"Field updated."}"#);
+                assert_eq!(card(&out).as_deref(), Some("Field updated."), "{format:?} {case}");
+                assert!(acts(&out).is_empty() && choice(&out).is_none() && h.take_jobs().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pending_reply_uses_the_new_goal_after_the_user_steers() {
+        for (steer, claim, expected) in [
+            ("leave it as a draft", "done \"Draft ready.\"\n", "Draft ready."),
+            ("reply to this email now", "done \"Sent.\"\n", ERR_UNSURE),
+            ("go ahead", "done \"Sent.\"\n", ERR_UNSURE),
+        ] {
+            let mut h = hands();
+            let (mut sc, _) = fill_reply(&mut h, "reply to this email", Some("Sent."));
+            let job = h.take_jobs().pop().expect("the draft needs another turn");
+            let out = h.on_hook(1560.0, &Hook::Steer { text: steer.into(), trust: Trust::User });
+            sc.id = cap(&out).expect("look after steer").0;
+            let late = write(&mut h, 1570.0, &job, "click e10\n", 100);
+            assert!(acts(&late).is_empty() && choice(&late).is_none());
+            h.on_screen(1580.0, &sc);
+            let out = answer_reply(&mut h, claim, "");
+            assert_eq!(card(&out).as_deref(), Some(expected));
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+        }
+
+        let mut h = hands();
+        let (_, out) = fill_reply_field(&mut h, "reply to this email", Some("Sent."), ("AXTextArea", "Body"), |h, _| {
+            let out = h.on_hook(1450.0, &Hook::Steer { text: "keep it in drafts".into(), trust: Trust::User });
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+        });
+        assert!(card(&out).is_none(), "the previous goal's completion is stale");
+        let out = answer_reply(&mut h, "done \"Draft ready.\"\n", "");
+        assert_eq!(card(&out).as_deref(), Some("Draft ready."));
+        assert!(acts(&out).is_empty() && choice(&out).is_none());
     }
 
     #[test]

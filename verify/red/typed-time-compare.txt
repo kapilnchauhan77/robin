@@ -1,0 +1,68 @@
+# made by 100x verify mutate
+# command: python3 -B scripts/test_compare.py
+# defect: scripts/compare.py:163 word: "verdict" becomes "Open"
+# exit: 1
+# digest: fdf2e33543705c00
+FAIL  typed-time-compare. a planted defect made the check fail at scripts/compare.py:163: word: "verdict" becomes "Open" (exit 1)
+....E...E.....E..E..
+======================================================================
+ERROR: test_a_missing_value_or_count_of_a_right_run_decides_no_typed_row (__main__.Compare.test_a_missing_value_or_count_of_a_right_run_decides_no_typed_row)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/scripts/test_compare.py", line 150, in test_a_missing_value_or_count_of_a_right_run_decides_no_typed_row
+    self.assertEqual((row(fast + slow, "typed_dispatch_ms")["verdict"], row(fast + slow, "typed_simulated_ms")["verdict"]), ("Win", "simulated win"))
+                      ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<project>/scripts/test_compare.py", line 27, in row
+    return next(r for r in compare.rows(records) if r["measure"] == measure)
+                           ~~~~~~~~~~~~^^^^^^^^^
+  File "<project>/scripts/compare.py", line 163, in rows
+    if measure == SIMULATED and row["Open"] in ("Win", "No worse", "Loss", "Open"):
+                                ~~~^^^^^^^^
+KeyError: 'Open'
+
+======================================================================
+ERROR: test_a_typed_dispatch_is_a_row_only_for_records_that_carry_the_fields (__main__.Compare.test_a_typed_dispatch_is_a_row_only_for_records_that_carry_the_fields)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/scripts/test_compare.py", line 122, in test_a_typed_dispatch_is_a_row_only_for_records_that_carry_the_fields
+    self.assertEqual({r["measure"] for r in compare.rows(new)}, {"first_command_ms", "turn_ms", "typed_dispatch_ms", "typed_simulated_ms"})
+                                            ~~~~~~~~~~~~^^^^^
+  File "<project>/scripts/compare.py", line 163, in rows
+    if measure == SIMULATED and row["Open"] in ("Win", "No worse", "Loss", "Open"):
+                                ~~~^^^^^^^^
+KeyError: 'Open'
+
+======================================================================
+ERROR: test_the_simulated_row_prices_every_counted_look_at_24_ms_and_is_never_a_win (__main__.Compare.test_the_simulated_row_prices_every_counted_look_at_24_ms_and_is_never_a_win)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/scripts/test_compare.py", line 132, in test_the_simulated_row_prices_every_counted_look_at_24_ms_and_is_never_a_win
+    self.assertEqual(row(fast, "typed_dispatch_ms")["verdict"], "No worse", "raw: 20 ms slower")
+                     ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<project>/scripts/test_compare.py", line 27, in row
+    return next(r for r in compare.rows(records) if r["measure"] == measure)
+                           ~~~~~~~~~~~~^^^^^^^^^
+  File "<project>/scripts/compare.py", line 163, in rows
+    if measure == SIMULATED and row["Open"] in ("Win", "No worse", "Loss", "Open"):
+                                ~~~^^^^^^^^
+KeyError: 'Open'
+
+======================================================================
+ERROR: test_typed_rows_are_never_pooled_across_paths_formats_models_or_loads (__main__.Compare.test_typed_rows_are_never_pooled_across_paths_formats_models_or_loads)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/scripts/test_compare.py", line 165, in test_typed_rows_are_never_pooled_across_paths_formats_models_or_loads
+    self.assertEqual(row(typed("robin", [3] * 20, [0] * 20, path="instant") + slow, measure)["verdict"], "other path", measure)
+                     ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<project>/scripts/test_compare.py", line 27, in row
+    return next(r for r in compare.rows(records) if r["measure"] == measure)
+                           ~~~~~~~~~~~~^^^^^^^^^
+  File "<project>/scripts/compare.py", line 163, in rows
+    if measure == SIMULATED and row["Open"] in ("Win", "No worse", "Loss", "Open"):
+                                ~~~^^^^^^^^
+KeyError: 'Open'
+
+----------------------------------------------------------------------
+Ran 20 tests in 7.678s
+
+FAILED (errors=4)

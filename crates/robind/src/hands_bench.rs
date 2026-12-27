@@ -776,6 +776,9 @@ pub struct LinesOut {
     pub stuck: bool,
     /// The load ended the run in the middle of the goal.
     pub cut: bool,
+    /// The first action of the first turn that was dispatched and not refused, from the hook to it ([`Dispatched`]). None: the
+    /// first turn dispatched none, or it came in a later turn.
+    pub typed: Option<Dispatched>,
 }
 
 enum Ev {
@@ -812,7 +815,9 @@ pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: 
     let mut out = LinesOut::default();
     let mut live: Vec<Running> = vec![];
     let task_id = h.next_task_id();
-    let mut work: VecDeque<Out> = h.on_hook(now(), hook).into();
+    let mut before = Before::default();
+    let mut first_turn: Option<tokio::time::Instant> = None;
+    let mut work: VecDeque<Out> = before.time(|| h.on_hook(now(), hook)).into();
     let (mut end, mut acted_at): (Option<(&'static str, bool)>, Option<tokio::time::Instant>) = (None, None);
     let (mut drawn, mut settle, mut looks, mut pictures, mut counts, mut strong_used) = (0.0, vec![], 0u32, 0u32, Value::Null, false);
     'run: loop {
@@ -823,6 +828,7 @@ pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: 
                         settle.push(since(a));
                     }
                     looks += 1;
+                    before.look();
                     let (mut s, picture) = if look.task.is_some() { w.look_task(&id, &look) } else { (w.look(&id, ""), true) };
                     if picture {
                         let (pic, took) = (env.picture)(&s);
@@ -831,14 +837,21 @@ pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: 
                         pictures += 1;
                     }
                     let s: Screen = serde_json::from_value(s).expect("the made-up app speaks the protocol");
-                    work.extend(h.on_screen(now(), &s));
+                    work.extend(before.time(|| h.on_screen(now(), &s)));
                 }
                 Out::Send(Outgoing::Glance { id, .. }) => {
+                    before.look();
                     let s: Screen = serde_json::from_value(w.look(&id, "")).expect("the made-up app speaks the protocol");
-                    work.extend(h.on_screen(now(), &s));
+                    work.extend(before.time(|| h.on_screen(now(), &s)));
                 }
                 Out::Send(Outgoing::Act { id, action, expect, .. }) => {
+                    // Before the app does it, and only in the first turn. A wait sends no command.
+                    let reached = (out.turns.len() <= 1 && out.typed.is_none()).then(|| before.reached(first_turn.map_or(0.0, since)));
                     let (d, after) = w.act_with(&action, expect.as_deref());
+                    if let (Some(at), false) = (reached, matches!(d, Did::Refused(_))) {
+                        out.typed = Some(at);
+                        before.finish();
+                    }
                     (env.acted)(&action);
                     // The turn that planned it is the newest: a turn that Hands moved on from has no line left to run.
                     let writing = out.turns.len().checked_sub(1).and_then(|i| live.iter().find(|l| l.turn == i)).map(|l| l.t0);
@@ -906,7 +919,12 @@ pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: 
                 .await;
                 let _ = tx2.send(Ev::Done(id, attempt, outcome));
             });
-            live.push(Running { id, attempt, cancel: stop, handle, turn: out.turns.len() - 1, t0: tokio::time::Instant::now(), stopped: false });
+            let t0 = tokio::time::Instant::now();
+            if first_turn.is_none() {
+                first_turn = Some(t0);
+                before.turn_started();
+            }
+            live.push(Running { id, attempt, cancel: stop, handle, turn: out.turns.len() - 1, t0, stopped: false });
         }
         // A turn nobody waits for any more is cancelled, and its conversation kept (K6).
         for l in live.iter_mut().filter(|l| !l.stopped && !h.wants(&l.id, l.attempt)) {
@@ -1241,13 +1259,32 @@ pub enum First {
     Nothing,
 }
 
-/// Says a goal to a fresh engine with the app of the case's start screen in front. The time is the engine's own.
+/// Says a goal to a fresh engine with the app of the case's start screen in front, as the user says it. The time is the engine's own.
 pub fn first(case: &Case, say: &str) -> Result<(First, f64), String> {
+    let text = crate::hands_eval::utterance(say);
+    first_with(case, |e| e.on_injected(1000.0, &text))
+}
+
+/// The same for a goal that is typed to Robin: [`Engine::on_typed`] with the plain words, nothing pasted and no wake word.
+pub fn first_typed(case: &Case, say: &str) -> Result<(First, f64), String> {
+    first_with(case, |e| e.on_typed(1000.0, say, &[]))
+}
+
+/// The cases whose first turn is measured as typed ([`typed_fields`]): the single commands of C1 and C2.
+pub fn typed_case(case: &str) -> bool {
+    matches!(case, "C1" | "C2")
+}
+
+/// How the goals of `case` reach Robin: typed for C1 and C2, spoken for every other case.
+pub fn entry(case: &Case, say: &str) -> Result<(First, f64), String> {
+    if typed_case(&case.case) { first_typed(case, say) } else { first(case, say) }
+}
+
+fn first_with(case: &Case, said: impl FnOnce(&mut Engine) -> Vec<Out>) -> Result<(First, f64), String> {
     let mut e = Engine::new(case.app_index());
     e.set_front_app(Some(case.front()?));
-    let text = crate::hands_eval::utterance(say);
     let t0 = std::time::Instant::now();
-    let out = e.on_injected(1000.0, &text);
+    let out = said(&mut e);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let f = out.into_iter().find_map(|o| match o {
         Out::Send(Outgoing::Action { action: Do::OpenUrl { url }, .. }) => Some(First::Instant(json!({"kind": "open_url", "url": url}))),
@@ -1259,6 +1296,70 @@ pub fn first(case: &Case, say: &str) -> Result<(First, f64), String> {
         _ => None,
     });
     Ok((f.unwrap_or(First::Nothing), ms))
+}
+
+/// From the hook that the engine handed to Hands to the first action that was dispatched to the made-up app, before the app
+/// did it, and the looks that came before it. The engine's time ([`first`]) is added by [`typed_fields`]. A wait sends nothing
+/// and a command that the app refuses is not that action. Neither are a line of the model, a question, a card, the time to
+/// draw a picture, a pause or the warm-up of a session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dispatched {
+    pub ms: f64,
+    pub looks: u32,
+}
+
+/// What of the first turn comes before its model turn: Hands' own calls, each timed on its own so that the intervals never
+/// overlap, and the looks it asked for. Once the model turn has started its own clock takes over the time, and the looks go on
+/// being counted until the first action is dispatched.
+#[derive(Debug, Default)]
+pub struct Before {
+    ms: f64,
+    looks: u32,
+    turn: bool,
+    done: bool,
+}
+
+impl Before {
+    /// Runs `f`, a call into Hands, and adds its time while no turn of the model has started.
+    pub fn time<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let t0 = std::time::Instant::now();
+        let r = f();
+        if !self.turn {
+            self.ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        r
+    }
+
+    /// One look that Hands asked for, a picture or not.
+    pub fn look(&mut self) {
+        if !self.done {
+            self.looks += 1;
+        }
+    }
+
+    pub fn turn_started(&mut self) {
+        self.turn = true;
+    }
+
+    /// The first action, `turn_ms` after the model turn started (0 for one that no model took part in).
+    pub fn reached(&self, turn_ms: f64) -> Dispatched {
+        Dispatched { ms: self.ms + turn_ms, looks: self.looks }
+    }
+
+    /// The action was dispatched and counts: nothing after it does.
+    pub fn finish(&mut self) {
+        self.done = true;
+    }
+}
+
+/// The two typed fields of the first turn of a goal of C1 or C2 (PLAN, row 35: whole typed task latency): from the typed
+/// submission to the first action dispatched, with the looks counted before it. Both are numbers, or both are null: a goal
+/// that dispatched nothing has no time, and never a 0.
+pub fn typed_fields(engine_ms: f64, d: Option<Dispatched>) -> Value {
+    match d {
+        Some(d) => json!({"typed_dispatch_ms": engine_ms + d.ms, "typed_looks": d.looks}),
+        None => json!({"typed_dispatch_ms": null, "typed_looks": null}),
+    }
 }
 
 /// What a phrase done at once did on the made-up app. No model took part: `jobs` is how many turns Hands asked for, and
@@ -1279,6 +1380,8 @@ pub struct QuickRun {
     /// are not in it: the real app's take their own time, which is not measured here. The engine's time is in [`first`].
     pub first_command_ms: Option<f64>,
     pub hands_ms: f64,
+    /// The first command, when it was dispatched and the made-up app did not refuse it, and the looks before it.
+    pub typed: Option<Dispatched>,
 }
 
 /// Runs the hook of a phrase done at once on the real `Hands` and the made-up app: the look it asks for, the check of its
@@ -1307,7 +1410,7 @@ fn run_quick_with(case: &Case, goal: usize, hook: &Hook, before_act: &mut dyn Fn
         r
     }
     let mut work: VecDeque<Out> = timed(&mut run.hands_ms, || h.on_hook(tick(), hook)).into();
-    let mut steps = 0;
+    let (mut steps, mut looks) = (0, 0);
     while let Some(o) = work.pop_front() {
         steps += 1;
         if steps > 50 {
@@ -1315,18 +1418,25 @@ fn run_quick_with(case: &Case, goal: usize, hook: &Hook, before_act: &mut dyn Fn
         }
         match o {
             Out::Send(Outgoing::CaptureScreen { id, look, .. }) => {
+                looks += u32::from(run.first_command_ms.is_none());
                 let s = if look.task.is_some() { w.look_task(&id, &look).0 } else { w.look(&id, "") };
                 let s: Screen = serde_json::from_value(s).map_err(|e| e.to_string())?;
                 work.extend(timed(&mut run.hands_ms, || h.on_screen(tick(), &s)));
             }
             Out::Send(Outgoing::Glance { id, .. }) => {
+                looks += u32::from(run.first_command_ms.is_none());
                 let s: Screen = serde_json::from_value(w.look(&id, "")).map_err(|e| e.to_string())?;
                 work.extend(timed(&mut run.hands_ms, || h.on_screen(tick(), &s)));
             }
             Out::Send(Outgoing::Act { id, action, expect, .. }) => {
+                let first = run.first_command_ms.is_none();
                 run.first_command_ms.get_or_insert(run.hands_ms);
+                let at = run.hands_ms;
                 before_act(&mut w);
                 let (d, after) = w.act_with(&action, expect.as_deref());
+                if first && !matches!(d, Did::Refused(_)) {
+                    run.typed = Some(Dispatched { ms: at, looks });
+                }
                 run.commands += 1;
                 match d {
                     Did::Right => run.right += 1,
@@ -1781,6 +1891,83 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_goal_is_said_to_robin_as_the_plain_words_and_does_what_the_spoken_one_does() {
+        let c1 = case("c1");
+        for say in ["search the web for train times to Porto", "go to Wikipedia", "open a new tab"] {
+            let ((spoken, _), (typed, ms)) = (first(&c1, say).unwrap(), first_typed(&c1, say).unwrap());
+            assert_eq!(std::mem::discriminant(&spoken), std::mem::discriminant(&typed), "{say}: {spoken:?} {typed:?}");
+            assert!(!matches!(typed, First::Nothing) && ms > 0.0, "{say}");
+        }
+        // The typed entry needs no wake word. The spoken one does not hear plain words.
+        let heard = first_with(&c1, |e| e.on_injected(1000.0, "go to Wikipedia")).unwrap().0;
+        assert_eq!(heard, First::Nothing);
+    }
+
+    #[test]
+    fn the_goals_of_c1_and_c2_are_typed_to_the_engine_and_those_of_the_other_cases_are_spoken() {
+        let hook = |name: &str| {
+            let mut c = notes_case("open a new tab", "", "");
+            c.case = name.into();
+            let (f, _) = entry(&c, "open a new tab").unwrap();
+            let First::Task(Hook::Start { utt, goal, .. }) = f else { panic!("{name}: not a task: {f:?}") };
+            (utt, goal)
+        };
+        // A typed text is an utterance of its own, numbered far above the microphone's.
+        for name in ["C1", "C2"] {
+            let (utt, goal) = hook(name);
+            assert!(utt > 1 << 39 && goal == "open a new tab", "{name}: {utt} {goal}");
+        }
+        for name in ["C3", "C5", "X"] {
+            assert!(hook(name).0 < 1000, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_two_typed_fields_are_both_numbers_or_both_null() {
+        assert_eq!(typed_fields(2.5, Some(Dispatched { ms: 1.25, looks: 2 })), json!({"typed_dispatch_ms": 3.75, "typed_looks": 2}));
+        assert_eq!(typed_fields(2.5, None), json!({"typed_dispatch_ms": null, "typed_looks": null}));
+    }
+
+    #[test]
+    fn hands_calls_add_up_until_the_turn_starts_and_looks_count_until_the_action_is_dispatched() {
+        let mut b = Before::default();
+        b.time(|| std::thread::sleep(Duration::from_millis(5)));
+        b.look();
+        b.look();
+        let at = b.reached(0.0);
+        assert!(at.ms >= 5.0 && at.looks == 2, "{at:?}");
+        b.turn_started();
+        // From here the turn's own clock counts the time, so that no interval is counted twice.
+        b.time(|| std::thread::sleep(Duration::from_millis(5)));
+        b.look();
+        assert_eq!(b.reached(7.5), Dispatched { ms: at.ms + 7.5, looks: 3 });
+        b.finish();
+        b.look();
+        assert_eq!(b.reached(0.0).looks, 3, "a look after the first action is not counted");
+        assert_eq!(Before::default().reached(0.0), Dispatched { ms: 0.0, looks: 0 }, "the next goal starts from nothing");
+    }
+
+    #[test]
+    fn a_phrase_done_at_once_says_when_its_first_action_was_dispatched_and_the_one_look_before_it() {
+        let c1 = case("c1");
+        let (f, _) = first_typed(&c1, "open a new tab").unwrap();
+        let First::Quick(hook) = f else { panic!("not a quick action: {f:?}") };
+        let run = run_quick(&c1, 3, &hook).unwrap();
+        assert_eq!(run.typed, Some(Dispatched { ms: run.first_command_ms.unwrap(), looks: 1 }), "{run:?}");
+        // A key that the screen does not need is still dispatched. Whether it was right is another field.
+        let wrong = run_quick(&c1, 1, &hook).unwrap();
+        assert_eq!((wrong.wrong, wrong.typed.map(|d| d.looks)), (1, Some(1)));
+        // Another app in front: nothing is dispatched. A card that asks is not an action either.
+        assert_eq!(run_quick(&notes_case("x", "", ""), 1, &hook).unwrap().typed, None);
+        let text = r#"["body","AXTextArea","Body",[0,0,300,300],{"value":"milk and eggs","focused":true}]"#;
+        let c = notes_case("save", text, r#","asks":{"label":"","fields":{}}"#);
+        let (f, _) = first_typed(&c, "save").unwrap();
+        let First::Quick(h) = f else { panic!("not a quick action: {f:?}") };
+        let asked = run_quick(&c, 1, &h).unwrap();
+        assert_eq!((asked.commands, asked.end.map(|e| e.0), asked.typed), (0, Some("asked_ok"), None));
+    }
+
+    #[test]
     fn every_goal_starts_a_task_or_is_done_at_once() {
         for name in ["c1", "c2", "c3", "c4", "c5"] {
             let c = case(name);
@@ -2055,6 +2242,24 @@ mod tests {
         }
         assert_eq!((&f["acts_during_stream"], &f["commands_ok"], &f["bad_format"], &f["cancelled"]), (&json!(1), &json!(1), &json!(false), &json!(false)));
         assert!(!f.to_string().to_lowercase().contains("wikipedia"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_command_of_the_first_turn_is_the_dispatch_with_the_looks_before_it_unless_the_app_refuses_it() {
+        // One look came before the command. The turn goes on after it, writing and waiting: that is not in the time.
+        let p = play("c1", 2, None, Box::new(|t, _| Act::Write(vec![format!("click {}\n", id(t, "link", "Wikipedia")), "done\n".into()]))).await;
+        let (t, d) = (&p.out.turns[0], p.out.typed.expect("the command was dispatched and done"));
+        assert_eq!((t.right, d.looks), (1, 1), "{t:?}");
+        assert!(d.ms.is_finite() && d.ms >= t.first_command_ms.unwrap(), "{d:?} {t:?}");
+        // A wait is no action. The turn of a single goal ends with its writing, so nothing comes after the wait.
+        let p = play("c1", 2, None, Box::new(|_, _| Act::Write(vec!["wait 300\n".into(), "done\n".into()]))).await;
+        assert_eq!(p.out.typed, None, "{:?}", p.out.turns[0]);
+        // Nothing to do: the model says it is done. There is no dispatch, and no 0.
+        let p = play("c1", 2, None, Box::new(|_, _| Act::Write(say(&["done\n"])))).await;
+        assert_eq!((p.out.turns[0].commands, p.out.typed), (0, None));
+        // The start page switches Back off: the app refuses the command, which is dropped. A later turn that works is not the first.
+        let p = play("c1", 2, None, Box::new(|t, n| if n == 0 { Act::Write(vec![format!("click {}\n", id(t, "button", "Back"))]) } else { Act::Write(say(&["done\n"])) })).await;
+        assert_eq!((p.out.turns[0].dropped, p.out.typed), (1, None));
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,25 +1,26 @@
 # made by 100x verify mutate
-# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test hands_tools -- a_typed_goal the_goals_of_c1_and_c2 the_two_typed_fields hands_calls_add_up a_phrase_done_at_once_says the_first_command_of_the_first_turn
-# defect: crates/robind/src/hands_bench.rs:1225 edit: C1 and C2 are spoken
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test hands_tools -- a_typed_goal the_goals_of_c1_and_c2 the_two_typed_fields hands_calls_add_up a_phrase_done_at_once_says the_first_command_of_the_first_turn a_quick_action_for_a_window_that_changed
+# defect: crates/robind/src/hands_bench.rs:1437 edit: Count a shortcut refused because the window changed.
 # exit: 101
-# digest: f3df883d90b4190d
-FAIL  typed-time-records. a planted defect made the check fail at crates/robind/src/hands_bench.rs:1225: edit: C1 and C2 are spoken (exit 101)
-running 6 tests
-. 1/6
-hands_bench::tests::the_goals_of_c1_and_c2_are_typed_to_the_engine_and_those_of_the_other_cases_are_spoken --- FAILED
-....
+# digest: e0ae09dc40454df7
+FAIL  typed-time-records. a planted defect made the check fail at crates/robind/src/hands_bench.rs:1437: edit: Count a shortcut refused because the window changed. (exit 101)
+running 7 tests
+hands_bench::tests::a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again --- FAILED
+......
 failures:
 
----- hands_bench::tests::the_goals_of_c1_and_c2_are_typed_to_the_engine_and_those_of_the_other_cases_are_spoken stdout ----
+---- hands_bench::tests::a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again stdout ----
 
-thread 'hands_bench::tests::the_goals_of_c1_and_c2_are_typed_to_the_engine_and_those_of_the_other_cases_are_spoken' (143425490) panicked at crates/robind/src/hands_bench.rs:1721:13:
-C1: 1 open a new tab
+thread 'hands_bench::tests::a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again' (143567233) panicked at crates/robind/src/hands_bench.rs:1876:9:
+assertion `left == right` failed: the changed window refused the key before dispatch
+  left: Some(Dispatched { ms: 0.061083, looks: 1 })
+ right: None
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    hands_bench::tests::the_goals_of_c1_and_c2_are_typed_to_the_engine_and_those_of_the_other_cases_are_spoken
+    hands_bench::tests::a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again
 
-test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 1594 filtered out; finished in 0.07s
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 1634 filtered out; finished in 0.10s
 
 error: test failed, to rerun pass `-p robind --lib`

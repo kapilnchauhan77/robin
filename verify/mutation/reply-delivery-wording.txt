@@ -1,0 +1,17 @@
+$ set -e; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cache/robin-build/offline-26}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}"; export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200; reply_home=$(mktemp -d); trap 'rmdir "$reply_home" 2>/dev/null || true' EXIT; export HOME="$reply_home" CFFIXED_USER_HOME="$reply_home" ROBIN_SECURITY="$reply_home/no-provider-store"; slot rtk bypass cargo test --locked --offline -p robind --lib -- reply_wording pending_reply a_done_deferred a_deferred_done a_done_after_an_approved_send_press a_send_press_the_app_could an_unrelated_step_or_new_words a_steer_withdraws
+mutate reply-delivery-wording
+files crates/robind/src/hands.rs, crates/robind/src/hands/lines.rs
+planted 2 edits from the list you wrote.
+killed    2. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     2 of 2 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands.rs:291  edit: Ignore explicit delivery deferrals that follow the reply body.. exit 101
+  killed    crates/robind/src/hands/lines.rs:1387  edit: Publish an unsupported delivery claim in a Lines progress update.. exit 101

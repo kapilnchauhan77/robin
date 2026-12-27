@@ -1,0 +1,47 @@
+# made by 100x verify mutate
+# command: set -eo pipefail; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cache/robin-build/offline-26" RUSTUP_HOME="$HOME/.rustup"; export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 SLOT_DIR="$HOME/.cache/slots"; reply_home=$(mktemp -d); trap 'rmdir "$reply_home" 2>/dev/null || true' EXIT; export HOME="$reply_home" CFFIXED_USER_HOME="$reply_home" ROBIN_SECURITY="${ROBIN_SECURITY:-$reply_home/no-provider-store}"; slot rtk bypass cargo test --locked --offline -p robind --lib -- pending_reply a_done_deferred a_deferred_done after_the_doubt a_done_after_an_approved_send_press a_send_press_the_app_could_not an_unrelated_step_or_new_words a_new_request_after_an_unsure i2_after_a_type a_steer_withdraws 2>&1 | tee "${REPLY_IDENTITY_TEST_LOG:-/dev/null}"
+# defect: crates/robind/src/hands.rs:308 edit: Miss the delivery instruction after a comma
+# exit: 101
+# digest: 33ef855c9e580f70
+FAIL  reply-draft-identity. a planted defect made the check fail at crates/robind/src/hands.rs:308: edit: Miss the delivery instruction after a comma (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 45.81s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-reply-draft26/debug/build/robind/c561cfd40eda6cb0/out/robind-c561cfd40eda6cb0)
+
+running 20 tests
+test hands::lines::tests::a_deferred_done_cannot_use_a_later_edit_as_proof_that_share_worked ... ok
+test hands::lines::tests::a_steer_withdraws_an_open_card ... ok
+test hands::lines::tests::a_deferred_done_after_an_approved_switch_needs_the_new_state_without_an_alert ... ok
+test hands::lines::tests::a_deferred_done_after_a_click_that_needed_no_ok_or_with_no_action_still_ends_the_task ... ok
+test hands::lines::tests::i2_after_a_type_the_field_holds_a_draft_so_a_reply_asks ... ok
+test hands::lines::tests::a_done_deferred_to_the_turn_after_an_approved_click_is_not_taken_for_the_result ... ok
+test hands::lines::tests::a_steer_withdraws_the_card_drops_the_queue_cancels_the_action_and_looks_again ... ok
+test hands::lines::tests::after_the_doubt_a_second_try_needs_its_own_ok_and_nothing_is_resent_alone ... ok
+test hands::lines::tests::pending_reply_continues_to_approval_after_inline_done ... ok
+test hands::lines::tests::pending_reply_legacy_identity_requires_matching_context ... ok
+test hands::lines::tests::pending_reply_draft_only_and_edit_goals_can_finish ... ok
+test hands::lines::tests::pending_reply_stops_after_a_second_bare_done ... FAILED
+test hands::lines::tests::pending_reply_with_default_json_screens_asks_once ... ok
+test hands::lines::tests::pending_reply_requires_an_edit_in_the_body ... ok
+test hands::lines::tests::pending_reply_uses_the_new_goal_after_the_user_steers ... ok
+test hands::tests::a_send_press_the_app_could_not_make_is_reported_as_a_failure ... ok
+test hands::tests::a_send_press_the_app_could_not_confirm_is_not_a_success_either ... ok
+test hands::tests::a_new_request_after_an_unsure_send_is_judged_on_its_own ... ok
+test hands::tests::a_done_after_an_approved_send_press_is_not_a_success_whatever_the_screen_shows ... ok
+test hands::tests::an_unrelated_step_or_new_words_do_not_prove_a_send_press ... ok
+
+failures:
+
+---- hands::lines::tests::pending_reply_stops_after_a_second_bare_done stdout ----
+
+thread 'hands::lines::tests::pending_reply_stops_after_a_second_bare_done' (144299605) panicked at crates/robind/src/hands/lines.rs:2518:13:
+Json
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::pending_reply_stops_after_a_second_bare_done
+
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 1686 filtered out; finished in 0.07s
+
+error: test failed, to rerun pass `-p robind --lib`

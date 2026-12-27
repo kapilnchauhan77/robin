@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "matches!(w, \"and\" | \"then\" | \",\") && names_delivery",
+    "replace": "matches!(w, \"and\" | \"then\") && names_delivery",
+    "why": "Miss the delivery instruction after a comma"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "(None, None) => json && !self.app.trim().is_empty() && !self.title.trim().is_empty(),",
+    "replace": "(None, None) => !json && !self.app.trim().is_empty() && !self.title.trim().is_empty(),",
+    "why": "Discard completed body edits on legacy JSON screens"
+  }
+]

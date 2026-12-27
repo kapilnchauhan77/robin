@@ -247,6 +247,112 @@ fn strip_leads(cmd: &str) -> &str {
     }
 }
 
+/// Recognize a direct delivery request without treating quoted message text as an instruction.
+fn asks_to_deliver(goal: &str) -> bool {
+    let mut command = String::new();
+    let mut quote = None;
+    let mut previous = ' ';
+    let mut chars = goal.chars().peekable();
+    while let Some(c) = chars.next() {
+        let delimiter = match c {
+            '"' | '\u{201c}' | '\u{201d}' | '\u{ab}' | '\u{bb}' => Some('"'),
+            '\'' | '\u{2018}' | '\u{2019}'
+                if !previous.is_alphanumeric() || quote == Some('\'') && !chars.peek().is_some_and(|next| next.is_alphanumeric()) => Some('\''),
+            '`' => Some('`'),
+            _ => None,
+        };
+        match quote {
+            Some(open) if delimiter == Some(open) => {
+                quote = None;
+                command.push_str(" , ");
+            }
+            None if delimiter.is_some() => {
+                quote = delimiter;
+                command.push_str(" quoted ");
+            }
+            None if matches!(c, ',' | ';' | '.' | '!' | '?') => command.push_str(" , "),
+            None if c == ':' => command.push_str(" : "),
+            None => command.push(c),
+            _ => {}
+        }
+        previous = c;
+    }
+
+    let command = command.split_whitespace().map(|word| match word {
+        "," | ":" => word.to_string(),
+        _ => normalize(word),
+    }).collect::<Vec<_>>().join(" ");
+    let words: Vec<_> = strip_leads(&command).split_whitespace().collect();
+    let body = words.iter().position(|w| matches!(*w, "say" | "saying" | "tell" | "telling" | "with" | "that" | "quoted" | ":")).unwrap_or(words.len());
+    let separator = |w: &&str| matches!(*w, "and" | "but" | "then" | ",");
+    let before_body = words[..body].split(separator);
+    // In the body, consider only clauses that explicitly qualify delivery. A time or negation by itself
+    // belongs to the message, as in "and call her later" or "but don't wait for me".
+    let after_body = words[body..].split(separator).skip(1);
+    if before_body.clone().chain(after_body).any(holds_delivery) {
+        return false;
+    }
+    before_body.map(delivery_clause).any(names_delivery)
+}
+
+fn delivery_clause<'a>(mut clause: &'a [&'a str]) -> &'a [&'a str] {
+    while let ["please" | "actually" | "just" | "only", rest @ ..] = clause {
+        clause = rest;
+    }
+    clause
+}
+
+fn names_delivery(clause: &[&str]) -> bool {
+    match clause {
+        ["email" | "message", "subject" | "body" | "header" | "field", ..]
+        | ["email" | "message", "the", "subject" | "body" | "header" | "field", ..] => false,
+        ["reply" | "respond" | "send" | "forward" | "email" | "message", ..] => true,
+        _ => false,
+    }
+}
+
+fn holds_delivery(clause: &[&str]) -> bool {
+    if matches!(clause, ["just" | "only", "draft" | "edit", ..]) {
+        return true;
+    }
+    let clause = delivery_clause(clause);
+    match clause {
+        ["do", "not", rest @ ..] | ["dont" | "never" | "not", rest @ ..] => names_delivery(delivery_clause(rest)),
+        ["hold", "off"] | ["hold", "off", "on", "sending", ..] | ["draft", "it" | "only", ..] | ["without", "sending", ..]
+        | ["leave" | "keep" | "save" | "put", "it" | "this", "in" | "as", "a" | "the", "draft" | "drafts", ..]
+        | ["leave" | "keep" | "save" | "put", "it" | "this", "in", "drafts", ..]
+        | ["leave" | "keep" | "save" | "put", .., "draft" | "drafts" | "unsent"] => true,
+        ["wait" | "defer" | "schedule", rest @ ..] => rest.iter().any(|w| matches!(*w, "send" | "sending" | "delivery")),
+        _ => names_delivery(clause) && (clause.windows(2).any(|pair| matches!(pair, ["without", "sending"]))
+            || clause.iter().any(|w| matches!(*w, "later" | "tomorrow" | "tonight" | "after" | "when" | "until"))),
+    }
+}
+
+fn claims_delivery(say: &str) -> bool {
+    say.split(['.', '!', '?', ';', ',']).any(|part| {
+        let part = normalize(part);
+        let words: Vec<_> = part.split_whitespace().collect();
+        if words.iter().any(|w| matches!(*w, "not" | "never" | "unsent" | "havent" | "hasnt" | "wasnt" | "didnt" | "yet")) {
+            return false;
+        }
+        match words.as_slice() {
+            ["sent"] | ["sent", "it" | "the" | "your" | "successfully" | "to", ..]
+            | ["delivered" | "replied" | "forwarded" | "emailed", ..]
+            | ["i" | "ive" | "successfully", "sent" | "delivered" | "replied" | "forwarded" | "emailed", ..]
+            | ["i", "have" | "just", "sent" | "delivered" | "replied" | "forwarded" | "emailed", ..] => true,
+            _ => words.iter().any(|w| matches!(*w, "email" | "message" | "reply"))
+                && (matches!(words.as_slice(), [.., "sent" | "delivered"] | [.., "sent" | "delivered", "successfully"])
+                    || words.windows(2).any(|pair| matches!(pair, ["was" | "been", "sent" | "delivered"]))),
+        }
+    })
+}
+
+/// Acknowledging or resuming the task does not replace its goal.
+fn continues_goal(text: &str) -> bool {
+    let words = normalize(text);
+    matches!(reply(&words, Mode::Waiting), Some(Hook::Approve)) || matches!(reply(&words, Mode::Running), Some(Hook::Resume))
+}
+
 /// Ways to ask for mail, the calendar or GitHub that do not start with a task verb: "summarise my unread mail",
 /// "what's on my calendar", "do I have any new email".
 const REQUEST_STARTS: &[&str] = &[
@@ -940,11 +1046,26 @@ impl Planned {
     }
 }
 
+/// Where a dispatched body edit went. Element ids belong to one snapshot, so they can't identify a field on a later look.
+#[derive(Debug, Clone)]
+struct BodyEdit {
+    place: lines::Place,
+    layer: crate::ipc::Layer,
+    dialog: Option<String>,
+    before: String,
+}
+
+fn composer_body(e: &Element) -> bool {
+    !e.secure && e.role == "AXTextArea"
+        && matches!(normalize(&e.label).as_str(), "body" | "message" | "message body" | "reply" | "reply body" | "write a message" | "write a reply")
+}
+
 #[derive(Debug, Clone)]
 struct StepRec {
     kind: &'static str,
     label: String,
     text: Option<String>,
+    body_edit: Option<Box<BodyEdit>>,
     ok: bool,
     /// The app could not tell whether it happened (the browser did not answer).
     unknown: bool,
@@ -1178,6 +1299,8 @@ struct Task {
     data: Option<String>,
     /// Why the last answer could not be used, for the next plan only.
     note: Option<String>,
+    /// The planner has had one chance to finish the requested delivery after claiming a visible draft was done.
+    draft_claim: bool,
     /// What the user dropped on the mark for this task.
     subject: Option<Subject>,
     /// Text from a tool result or dropped text reached the model: any later text argument needs the OK.
@@ -1423,6 +1546,38 @@ impl Task {
             failure = Some(("action_failed", QUICK_FAILED));
         }
         failure
+    }
+
+    fn wants_delivery(&self) -> bool {
+        let goal = self.user_steers().rfind(|text| !continues_goal(text)).unwrap_or(&self.goal);
+        self.trust == Trust::User && asks_to_deliver(goal)
+    }
+
+    fn unattempted_delivery_claim(&self, say: &str) -> bool {
+        claims_delivery(say) && !self.steps.iter().any(|step| step.delivers)
+            && (self.steps.iter().any(|step| step.body_edit.is_some())
+                || self.screen.as_ref().is_some_and(|sc| sc.elements.iter().any(composer_body))
+                || self.wants_delivery())
+    }
+
+    fn has_visible_draft_edit(&self) -> bool {
+        let Some(sc) = &self.screen else { return false };
+        let place = lines::place_of(sc);
+        self.steps.iter().rev().any(|step| {
+            let Some(edit) = step.body_edit.as_ref().filter(|edit| step.ok && !step.unknown && edit.place == place) else { return false };
+            let Some(text) = step.text.as_deref().map(str::trim).filter(|text| !text.is_empty()) else { return false };
+            let mut bodies = sc.elements.iter().filter(|e| composer_body(e) && e.label == step.label && e.layer == edit.layer);
+            let Some(body) = bodies.next() else { return false };
+            if bodies.next().is_some() || body.dialog != edit.dialog {
+                return false;
+            }
+            body.value.as_deref().is_some_and(|value| value.contains(text) && detail_hash(value) != edit.before)
+                && sc.elements.iter().any(|e| {
+                    e.enabled && e.layer == body.layer && e.dialog == body.dialog
+                        && matches!(e.role.as_str(), "AXButton" | "AXToolbarButton")
+                        && safety::press_class(&target(e), "") == Some("send")
+                })
+        })
     }
 
     /// The goal, then the words the user added to it.
@@ -2365,6 +2520,7 @@ impl Hands {
                     history: if is_quick { None } else { self.history.take() },
                     no_heavy: !is_quick && std::mem::take(&mut self.no_heavy),
                     run: None,
+                    draft_claim: false,
                     // Only the user's own request names a shortcut: not a goal Robin built, and not a phrase done at once.
                     ln: lines::State::new(self.cfg.format == Format::Lines, goal, (!is_quick && *trust == Trust::User).then(|| self.me.shortcut(goal)).flatten()),
                 });
@@ -2434,10 +2590,13 @@ impl Hands {
     fn steer(&mut self, now: f64, text: &str, trust: Trust, out: &mut Vec<Out>) {
         let text = cut(text.trim(), MAX_TEXT);
         let Some(t) = self.task.as_mut().filter(|_| !text.is_empty()) else { return };
-        t.steers.push((text, trust));
         if trust != Trust::User {
             t.trust = Trust::Untrusted;
+        } else if t.draft_claim && !continues_goal(&text) && !asks_to_deliver(&text) {
+            t.draft_claim = false;
         }
+        t.steers.push((text, trust));
+        t.ln.clear_deferred_done();
         (t.stale, t.held, t.note, t.last_sig, t.pause_after_act) = (None, None, None, None, None);
         (t.bad, t.repeats) = (0, 0);
         t.drop_batch();
@@ -2854,11 +3013,36 @@ impl Hands {
                 if let Some((why, message)) = t.delivery_issue() {
                     return self.end(now, "failed", why, Some((message, true)), out);
                 }
+                if self.check_draft_done(now, &say, out) {
+                    return;
+                }
                 let say = if say.is_empty() { "Done.".to_string() } else { say };
                 self.end(now, "done", "done", Some((&say, false)), out);
             }
             Ok(Answer::Act { action, how, .. }) => self.on_action(now, action, how, out),
         }
+    }
+
+    /// A filled composer proves drafting only. Replan once without changing the draft or dispatching an action.
+    fn check_draft_done(&mut self, now: f64, say: &str, out: &mut Vec<Out>) -> bool {
+        let Some(t) = self.task.as_mut() else { return false };
+        if t.draft_claim {
+            self.end(now, "failed", "unproven", Some((lines::ERR_UNSURE, true)), out);
+        } else if t.has_visible_draft_edit() && t.wants_delivery() {
+            t.draft_claim = true;
+            let note = "The text you wrote is still visible in the message body. That only shows the edit. Keep the draft intact and follow the user's goal and the usual approval rules.";
+            if t.ln.on {
+                self.replan_draft(now, note, out);
+            } else {
+                t.note = Some(note.into());
+                self.plan(now);
+            }
+        } else if t.unattempted_delivery_claim(say) {
+            self.end(now, "failed", "unproven", Some((lines::ERR_UNSURE, true)), out);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// The declared risk of a skill or a connector tool.
@@ -3317,7 +3501,21 @@ impl Hands {
         t.label = status_label(&p);
         presence(out, PresenceState::Acting, &t.label.clone());
         let kind = p.action.kind();
-        t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, harmless, error: None, delivers: p.delivers });
+        let field = match &p.action {
+            Action::Type { .. } => t.focused(),
+            Action::SetValue { el, .. } => t.element(el),
+            _ => None,
+        };
+        let body_edit = field.filter(|e| composer_body(e)).and_then(|e| {
+            let place = lines::place_of(t.screen.as_ref()?);
+            place.identifies_draft(!t.ln.on).then(|| Box::new(BodyEdit {
+                place, layer: e.layer, dialog: e.dialog.clone(), before: detail_hash(e.value.as_deref().unwrap_or("")),
+            }))
+        });
+        t.steps.push(StepRec {
+            kind, label: p.label.clone(), text: p.action.text().map(String::from), body_edit,
+            ok: true, unknown: false, harmless, error: None, delivers: p.delivers,
+        });
         if let Action::Wait { ms } = p.action {
             t.phase = Phase::Settle { opening: None };
             t.deadline = now + ms as f64;

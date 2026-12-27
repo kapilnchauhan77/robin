@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "    let after_body = words[body..].split(separator).skip(1);",
+    "replace": "    let after_body = std::iter::empty();",
+    "why": "Ignore explicit delivery deferrals that follow the reply body."
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "                if t.unattempted_delivery_claim(&text) {\n                    return Flow::Next;\n                }\n",
+    "replace": "",
+    "why": "Publish an unsupported delivery claim in a Lines progress update."
+  }
+]

@@ -1,0 +1,26 @@
+[
+  {
+    "file": "scripts/build.sh",
+    "find": "    shutil.copy2(artifacts[name], Path(out) / name)",
+    "replace": "    shutil.copy2(Path(\"target/release\") / name, Path(out) / name)",
+    "why": "Package a stale executable from the default Cargo output directory."
+  },
+  {
+    "file": "scripts/build.sh",
+    "find": "stage=$(mktemp -d build/robin.XXXXXX)",
+    "replace": "stage=build/new",
+    "why": "Reuse and remove a staging directory the invocation does not own."
+  },
+  {
+    "file": "scripts/build.sh",
+    "find": "    rename_swap = 0x00000002",
+    "replace": "    rename_swap = 0",
+    "why": "Drop the atomic exchange when an installed app already exists."
+  },
+  {
+    "file": "native/macos/Robin/Info.plist",
+    "find": "<key>LSMinimumSystemVersion</key><string>14.0</string>",
+    "replace": "<key>LSMinimumSystemVersion</key><string>26.0</string>",
+    "why": "Restore the previous bundle deployment target."
+  }
+]

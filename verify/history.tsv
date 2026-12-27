@@ -910,3 +910,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T08:09:25Z	keypress-discard-scan	sync	2b75a96	a6da7e2d57df0648	Reviewed the key arm and shared predicate. Eight focused tests passed. Both edits to the guard on line 2946 failed their tests without timeouts. Coverage is sampled on synthetic windows and fake application responses.	holds
 2026-12-27T08:10:13Z	headless-model-catalog	mutate	2b75a96	8c3cfbd852982de8	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/headless-model-catalog.txt	killed 1 of 1
 2026-12-27T08:10:14Z	headless-model-catalog	sync	2b75a96	8c3cfbd852982de8	The actual CLI passed with isolated homes, a fake credential helper and loopback catalogs. The built-in output assertion catches the exact line 42 edit.	holds
+2026-12-27T09:24:33Z	robin-f13-packaging	add	132321a	c7c8c21d803aaa80	The host build publishes one slice and the explicit offline universal build publishes both macOS 14 slices for the GUI and every required helper from Cargo-reported paths. The verified bundle preserves board resources and replaces the prior app only on success.	unchecked
+2026-12-27T09:24:41Z	robin-f13-packaging	run	132321a	c7c8c21d803aaa80	exit 0, 30 s	holds
+2026-12-27T09:26:44Z	robin-f13-packaging	mutate	132321a	c7c8c21d803aaa80	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/robin-f13-packaging.txt	killed 4 of 4

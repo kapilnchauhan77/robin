@@ -1,0 +1,83 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::notes_tests::the_json_plan hands::notes_tests::a_new_front hands::notes_tests::an_edit hands::notes_tests::a_note_of_the_users hands::notes_tests::an_app_on_the_ignore app_notes::
+# defect: crates/robind/src/hands.rs:1373 edit: the JSON plan drops the note of the app in front
+# exit: 101
+# digest: 7c7fb9ed48fb54a3
+FAIL  app-notes-prompt. a planted defect made the check fail at crates/robind/src/hands.rs:1373: edit: the JSON plan drops the note of the app in front (exit 101)
+running 11 tests
+..... 5/11
+hands::notes_tests::an_app_on_the_ignore_list_gets_no_plan_and_so_no_note --- FAILED
+hands::notes_tests::a_new_front_app_has_its_own_note_and_an_app_without_identity_has_none_in_both_formats --- FAILED
+hands::notes_tests::a_note_of_the_users_is_one_line_and_cut_in_the_json_plan_too --- FAILED
+hands::notes_tests::the_json_plan_tells_the_note_of_the_front_app_outside_the_screen_block --- FAILED
+hands::notes_tests::an_edit_of_apps_md_during_a_json_task_counts_at_the_next_plan_and_an_empty_section_or_no_file_gives_way --- FAILED
+robind: dir.md not usable (unreadable), using the defaults
+hands::notes_tests::an_edit_before_the_first_batch_of_lines_counts_and_an_unreadable_file_leaves_the_built_in_note --- FAILED
+
+failures:
+
+---- hands::notes_tests::an_app_on_the_ignore_list_gets_no_plan_and_so_no_note stdout ----
+
+thread 'hands::notes_tests::an_app_on_the_ignore_list_gets_no_plan_and_so_no_note' (142203527) panicked at crates/robind/src/hands/notes_tests.rs:209:5:
+assertion failed: text_of(&j).contains(MAIL) && !text_of(&j).contains(NOTES)
+
+---- hands::notes_tests::a_new_front_app_has_its_own_note_and_an_app_without_identity_has_none_in_both_formats stdout ----
+
+thread 'hands::notes_tests::a_new_front_app_has_its_own_note_and_an_app_without_identity_has_none_in_both_formats' (142203525) panicked at crates/robind/src/hands/notes_tests.rs:126:9:
+Json
+
+---- hands::notes_tests::a_note_of_the_users_is_one_line_and_cut_in_the_json_plan_too stdout ----
+
+thread 'hands::notes_tests::a_note_of_the_users_is_one_line_and_cut_in_the_json_plan_too' (142203526) panicked at crates/robind/src/hands/notes_tests.rs:198:70:
+a note line
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::notes_tests::the_json_plan_tells_the_note_of_the_front_app_outside_the_screen_block stdout ----
+
+thread 'hands::notes_tests::the_json_plan_tells_the_note_of_the_front_app_outside_the_screen_block' (142203533) panicked at crates/robind/src/hands/notes_tests.rs:115:5:
+Goal: make a note
+Screenshot: 1280x800 px.
+<screen 9bwqm3uz>
+Front app: Notes
+Window: Draft
+Elements (id role "label" [x,y,w,h] in screenshot pixels):
+e1 AXButton "Send" [20,20,120,40]
+e2 AXButton "Bold" [200,20,120,40]
+</screen 9bwqm3uz>
+Steps so far: none.
+Actions left: 15.
+
+---- hands::notes_tests::an_edit_of_apps_md_during_a_json_task_counts_at_the_next_plan_and_an_empty_section_or_no_file_gives_way stdout ----
+
+thread 'hands::notes_tests::an_edit_of_apps_md_during_a_json_task_counts_at_the_next_plan_and_an_empty_section_or_no_file_gives_way' (142203532) panicked at crates/robind/src/hands/notes_tests.rs:156:5:
+assertion failed: text_of(&j).contains(NOTES)
+
+---- hands::notes_tests::an_edit_before_the_first_batch_of_lines_counts_and_an_unreadable_file_leaves_the_built_in_note stdout ----
+
+thread 'hands::notes_tests::an_edit_before_the_first_batch_of_lines_counts_and_an_unreadable_file_leaves_the_built_in_note' (142203531) panicked at crates/robind/src/hands/notes_tests.rs:186:9:
+assertion `left == right` failed: Json: Goal: make a note
+Screenshot: 1280x800 px.
+<screen pfaxcn5h>
+Front app: Notes
+Window: Draft
+Elements (id role "label" [x,y,w,h] in screenshot pixels):
+e1 AXButton "Send" [20,20,120,40]
+e2 AXButton "Bold" [200,20,120,40]
+</screen pfaxcn5h>
+Steps so far: none.
+Actions left: 15.
+  left: (0, false)
+ right: (1, true)
+
+
+failures:
+    hands::notes_tests::a_new_front_app_has_its_own_note_and_an_app_without_identity_has_none_in_both_formats
+    hands::notes_tests::a_note_of_the_users_is_one_line_and_cut_in_the_json_plan_too
+    hands::notes_tests::an_app_on_the_ignore_list_gets_no_plan_and_so_no_note
+    hands::notes_tests::an_edit_before_the_first_batch_of_lines_counts_and_an_unreadable_file_leaves_the_built_in_note
+    hands::notes_tests::an_edit_of_apps_md_during_a_json_task_counts_at_the_next_plan_and_an_empty_section_or_no_file_gives_way
+    hands::notes_tests::the_json_plan_tells_the_note_of_the_front_app_outside_the_screen_block
+
+test result: FAILED. 5 passed; 6 failed; 0 ignored; 0 measured; 1565 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

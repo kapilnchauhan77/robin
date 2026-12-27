@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::notes_tests::a_saved_shortcut hands::notes_tests::a_shortcut hands::notes_tests::what_is_not rules::tests::shortcuts_come_only
+# defect: crates/robind/src/rules.rs:572 edit: Activate a shortcut that was cut off at the file cap.
+# exit: 101
+# digest: 4e9c5e18f65fb9c7
+FAIL  me-shortcuts. a planted defect made the check fail at crates/robind/src/rules.rs:572: edit: Activate a shortcut that was cut off at the file cap. (exit 101)
+running 10 tests
+....... 7/10
+rules::tests::shortcuts_come_only_from_complete_lines_within_the_file_cap --- FAILED
+..
+failures:
+
+---- rules::tests::shortcuts_come_only_from_complete_lines_within_the_file_cap stdout ----
+
+thread 'rules::tests::shortcuts_come_only_from_complete_lines_within_the_file_cap' (142829864) panicked at crates/robind/src/rules.rs:1229:9:
+assertion `left == right` failed: a cut-off restriction must not become a different instruction
+  left: Some("prepare a bill")
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    rules::tests::shortcuts_come_only_from_complete_lines_within_the_file_cap
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 1569 filtered out; finished in 0.26s
+
+error: test failed, to rerun pass `-p robind --lib`

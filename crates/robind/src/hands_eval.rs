@@ -258,6 +258,7 @@ impl Plan {
         let line = match &parsed {
             Err(e) => return vec![format!("(not understood: {e:?})")],
             Ok(Answer::Act { action, .. }) => format!("{action:?}"),
+            Ok(Answer::Ink(ink)) => format!("overlay {}", ink.kind()),
             Ok(Answer::Done { .. }) => return vec!["done".into()],
             Ok(Answer::Fail { reason, .. }) => return vec![format!("gives up: {reason:?}")],
             Ok(Answer::Ask { question, .. }) => return vec![format!("asks you: {question:?}")],
@@ -265,6 +266,7 @@ impl Plan {
         };
         let sent = out.iter().find_map(|o| match o {
             Out::Send(Outgoing::Act { .. }) => Some("allowed".to_string()),
+            Out::Send(Outgoing::Ink { .. } | Outgoing::ClearInk) => Some("allowed".to_string()),
             Out::Send(Outgoing::ChoiceCard { text, .. }) => Some(format!("needs your OK: {text:?}")),
             _ => None,
         });

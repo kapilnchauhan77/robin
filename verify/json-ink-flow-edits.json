@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands/json_ink.rs",
+    "find": "send(out, message);",
+    "replace": "drop(message);",
+    "why": "Advance the task without delivering the overlay requested by the user"
+  }
+]

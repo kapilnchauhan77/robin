@@ -32,6 +32,8 @@ const MAX_ACTIONS_TOTAL: u32 = 400;
 pub(super) const RUN_MS_PER_TURN: f64 = 8000.0;
 /// Drawings and spoken lines one task may add (the app also bounds them).
 const MAX_MARKS: u32 = 40;
+pub(super) const INK_TEXT_LIMIT: usize = 60;
+pub(super) const INK_POINT_LIMIT: usize = 200;
 const MAX_SAYS: u32 = 6;
 /// The plan on which the strong model takes over a long task (T4).
 const STRONG_PLAN: u32 = 6;
@@ -929,7 +931,7 @@ fn shape_kind(s: Shape) -> look::MarkKind {
 }
 
 /// `#RRGGBB` for a colour word of the language or a hex colour. A colour that is not one gives none.
-fn color_hex(c: &Color) -> Option<String> {
+pub(super) fn color_hex(c: &Color) -> Option<String> {
     let w = c.0.to_lowercase();
     if let Some(h) = w.strip_prefix('#') {
         return (h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", h.to_uppercase()));
@@ -1150,7 +1152,7 @@ impl Hands {
                 if points.len() < 2 {
                     return Plan::Not("a drawing needs two points at least");
                 }
-                let pts: Vec<look::Pt> = points.iter().take(200).map(|(x, y)| look::Pt { x: f64::from(*x), y: f64::from(*y) }).collect();
+                let pts: Vec<look::Pt> = points.iter().take(INK_POINT_LIMIT).map(|(x, y)| look::Pt { x: f64::from(*x), y: f64::from(*y) }).collect();
                 let (min_x, max_x) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
                 let (min_y, max_y) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
                 let mut m = look::Mark::new(look::MarkKind::Path, Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }, None);
@@ -1165,10 +1167,25 @@ impl Hands {
             Cmd::Draw { color, .. } => (None, None, color.as_ref()),
             _ => (None, None, None),
         };
-        m.text = text.map(|x| one_line(&x, 60)).filter(|x| !x.is_empty());
+        m.text = text.map(|x| one_line(&x, INK_TEXT_LIMIT)).filter(|x| !x.is_empty());
         m.n = n;
         m.color = color.and_then(color_hex);
         Plan::Ink(vec![m])
+    }
+
+    pub(super) fn ink_marks(&self, cmd: &Cmd) -> Result<Vec<look::Mark>, &'static str> {
+        match self.ink_plan(cmd) {
+            Plan::Ink(marks) => Ok(marks),
+            Plan::Not(reason) => Err(reason),
+            _ => Err("the annotation target is missing"),
+        }
+    }
+
+    pub(super) fn ink_message(&mut self, marks: Vec<look::Mark>) -> Outgoing {
+        let t = self.task.as_mut().unwrap();
+        let id = format!("{}.k{}", t.id, t.ln.marks);
+        t.ln.marks += marks.len() as u32;
+        Outgoing::Ink { id, marks, ttl_ms: look::INK_TTL_MS, add: true }
     }
 
     // MARK: a batch begins
@@ -1442,11 +1459,8 @@ impl Hands {
                 Flow::Next
             }
             Plan::Ink(marks) => {
-                let t = self.task.as_mut().unwrap();
-                let id = format!("{}.k{}", t.id, t.ln.marks);
-                t.ln.marks += marks.len() as u32;
-                t.run.as_mut().unwrap().results.push((n, Did::Ok));
-                send(out, Outgoing::Ink { id, marks, ttl_ms: look::INK_TTL_MS, add: true });
+                self.task.as_mut().unwrap().run.as_mut().unwrap().results.push((n, Did::Ok));
+                send(out, self.ink_message(marks));
                 Flow::Next
             }
             Plan::Clear(only) => {

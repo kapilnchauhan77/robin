@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: bash verify/json-ink-check.sh parser
+# defect: crates/robind/src/hands/json_ink.rs:72 edit: Accept an annotation envelope alongside a conflicting completion or handoff field
+# exit: 1
+# digest: 00299ad463f700e4
+FAIL  json-ink-single-action. a planted defect made the check fail at crates/robind/src/hands/json_ink.rs:72: edit: Accept an annotation envelope alongside a conflicting completion or handoff field (exit 1)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 35.19s
+     Running unittests src/lib.rs (/private/tmp/robin-swift27.kLRvFHW3/ink30/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 1 test
+test hands::tests::json_ink_refuses_mixed_and_malformed_replies ... FAILED
+
+failures:
+
+---- hands::tests::json_ink_refuses_mixed_and_malformed_replies stdout ----
+
+thread 'hands::tests::json_ink_refuses_mixed_and_malformed_replies' (156544000) panicked at crates/robind/src/hands.rs:4312:13:
+assertion failed: json_ink_only_visual(&out).is_empty() && task_rec(&out).is_none()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::json_ink_refuses_mixed_and_malformed_replies
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1759 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

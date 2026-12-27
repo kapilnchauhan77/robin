@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands/json_ink.rs",
+    "find": "#[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct Reply {",
+    "replace": "#[derive(Deserialize)]\nstruct Reply {",
+    "why": "Accept an annotation envelope alongside a conflicting completion or handoff field"
+  }
+]

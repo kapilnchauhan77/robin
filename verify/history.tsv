@@ -676,3 +676,5 @@ ts	id	event	commit	hash	note	result
 2026-12-27T01:21:20Z	instant-grammar	sync	711ea4a	af777d0dfa31426c	Read the for-me courtesy in strip_courtesy and link: one trailing for me, only with a word left, address branch only. Run passes 28 tests, scoped mutation 349-360 and 422-431 (2 each) caught after one survivor was closed with a test.	holds
 2026-12-27T01:21:42Z	typed-time-records	run	59acec3	1ee80b08df74926e	exit 0, 48 s	holds
 2026-12-27T01:23:42Z	typed-time-records	mutate	59acec3	1ee80b08df74926e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/typed-time-records.txt	killed 1 of 1
+2026-12-27T01:32:51Z	instant-grammar	run	bc834c9	f6a26b828b0b5d94	exit 0, 58.9 s	holds
+2026-12-27T01:35:35Z	instant-grammar	sync	bc834c9	f6a26b828b0b5d94	bc834c9 passed instant-grammar and preserved all 104 immediate reference routes. The fixed 200 scored 119, with the requested direct web search (#128) still counted as a disagreement. The 49 polite commands and four website forms all matched.	holds

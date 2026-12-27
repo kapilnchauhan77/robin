@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands_bench.rs",
+    "find": "if !strong && hands.near_strong() {",
+    "replace": "if !strong && hands.near_strong() && false {",
+    "why": "Skip the warm-up before a strong job."
+  },
+  {
+    "file": "crates/robind/src/hands_bench.rs",
+    "find": "if !strong && hands.near_strong() {",
+    "replace": "if !strong && (hands.near_strong() || true) {",
+    "why": "Warm before the threshold."
+  }
+]

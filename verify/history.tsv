@@ -815,3 +815,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T02:50:19Z	json-pointer-gestures	run	f445dc1	6530e20da1696cb6	exit 0, 34.5 s	holds
 2026-12-27T02:51:11Z	json-pointer-gestures	sync	f445dc1	6530e20da1696cb6	The planner still rejects duplicates and preserves endpoint order. The native action now identifies only the source in expect and carries the bound point destination separately. The updated planner and endpoint checks passed.	holds
 2026-12-27T02:52:58Z	waived-crates-robind-src-hands-json-pointer-tests-rs	retire	f445dc1		The shared-drag-endpoints property now covers this test file directly, including its fixture checks. The test-only waiver is redundant.	retired
+2026-12-27T03:09:12Z	risk-words-static-index	add	fa3fa8d	5fe5028ffba9bbb4	The built risk dictionary preserves every normalized key and ordered entry, including spellings, spacing flags, languages, classes and marks, and the first Show Sidebar judgment tokenizes only its input and stays nonconsequential.	unchecked
+2026-12-27T03:09:40Z	risk-words-static-index	run	fa3fa8d	5fe5028ffba9bbb4	exit 0, 62.5 s	holds
+2026-12-27T03:13:11Z	risk-words-static-index	mutate	fa3fa8d	5fe5028ffba9bbb4	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-static-index.txt	killed 1 of 1

@@ -841,3 +841,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T03:44:18Z	eval-routes-scroll	mutate	051162f	4cb2a63b72fee3f2	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-scroll.txt	killed 1 of 1
 2026-12-27T03:45:22Z	eval-routes-shipped-goals	mutate	051162f	bda7a8d3aba6a832	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-shipped-goals.txt	killed 1 of 1
 2026-12-27T03:46:29Z	choice-display-overflow-fixture	mutate	051162f	d93ab3eac8f957d0	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/choice-display-overflow-fixture.txt	killed 1 of 1
+2026-12-27T03:57:41Z	integration-check-notification-provider	add	fdeba12	cabd29a3ae863b9e	After rules reload, the first banner from an ignored app is dropped. An allowed banner reaches the notification summary with its app, title and body intact. The loopback provider receives requests only at the approved address.	unchecked
+2026-12-27T03:59:11Z	integration-check-notification-provider	run	fdeba12	cabd29a3ae863b9e	exit 0, 64.7 s	holds
+2026-12-27T04:02:13Z	integration-check-notification-provider	mutate	fdeba12	cabd29a3ae863b9e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/integration-check-notification-provider.txt	killed 1 of 1

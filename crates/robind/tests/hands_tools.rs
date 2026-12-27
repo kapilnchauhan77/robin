@@ -503,7 +503,21 @@ fn screen(id: &str) -> Value {
 /// Runs `hands-eval` as in a terminal window: `script` gives it one. Returns what the window shows.
 fn in_terminal(home: &Home, press: &str, args: &[&str]) -> Command {
     let mut c = Command::new("/usr/bin/script");
-    c.args(["-q", "/dev/null", EVAL]).args(args).env("HOME", &home.0).env("ROBIN_CLAUDE", FAKE).env("FAKE_PRESS", press);
+    #[cfg(target_os = "linux")]
+    {
+        // util-linux passes -c to a shell. Keep the path and arguments out of the shell source.
+        let mut command = String::from("exec \"$ROBIN_TEST_EVAL\"");
+        c.env("SHELL", "/bin/sh").env("ROBIN_TEST_EVAL", EVAL);
+        for (index, arg) in args.iter().enumerate() {
+            let variable = format!("ROBIN_TEST_ARG_{index}");
+            c.env(&variable, arg);
+            command.push_str(&format!(" \"${variable}\""));
+        }
+        c.args(["-q", "-e", "-c"]).arg(command).arg("/dev/null");
+    }
+    #[cfg(not(target_os = "linux"))]
+    c.args(["-q", "/dev/null", EVAL]).args(args);
+    c.env("HOME", &home.0).env("ROBIN_CLAUDE", FAKE).env("FAKE_PRESS", press);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }

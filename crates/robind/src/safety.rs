@@ -675,7 +675,7 @@ fn logs_out(keys: &str) -> bool {
 }
 
 /// Cmd-D presses "Don't Save" in a dialog that has it.
-fn is_cmd_d(keys: &str) -> bool {
+pub(crate) fn is_cmd_d(keys: &str) -> bool {
     cmd_with(keys, false, "d")
 }
 

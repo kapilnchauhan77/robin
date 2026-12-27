@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "let discards = safety::is_cmd_d(keys) && t.discards();",
+    "replace": "let discards = t.discards();",
+    "why": "Ordinary shortcuts scan the window for discard controls"
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "let discards = safety::is_cmd_d(keys) && t.discards();",
+    "replace": "let discards = keys == \"cmd+d\" && t.discards();",
+    "why": "Command aliases and additional modifiers lose their discard approval"
+  }
+]

@@ -528,3 +528,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T23:14:12Z	instant-window	mutate	d8961cf	d98b32e8bd8384dd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 3 of 3
 2026-12-26T23:14:13Z	instant-window	run	d8961cf	d98b32e8bd8384dd	exit 0, 97.1 s	holds
 2026-12-26T23:16:11Z	instant-window	sync	d8961cf	d98b32e8bd8384dd	Read the run_quick change and the new tests: a look naming no app, an empty app or a non-browser app stops with wrong_app; no cached-app fallback. Mutation on lines 2514-2517: 3 of 3 caught.	holds
+2026-12-27T00:33:20Z	instant-grammar	run	711ea4a	60cd168b24b0099f	exit 0, 168.4 s	holds
+2026-12-27T00:51:51Z	instant-grammar	mutate	711ea4a	60cd168b24b0099f	killed 1, survived 1, invalid 0. 2 planted of 12 possible, seed 1. Report in verify/mutation/instant-grammar.txt	killed 1 of 2
+2026-12-27T00:58:52Z	instant-grammar	mutate	711ea4a	60cd168b24b0099f	killed 2, survived 0, invalid 0. 2 planted of 27 possible, seed 1. Report in verify/mutation/instant-grammar.txt	killed 2 of 2
+2026-12-27T01:13:41Z	instant-grammar	run	711ea4a	af777d0dfa31426c	exit 0, 135.3 s	holds
+2026-12-27T01:21:13Z	instant-grammar	mutate	711ea4a	af777d0dfa31426c	killed 2, survived 0, invalid 0. 2 planted of 12 possible, seed 1. Report in verify/mutation/instant-grammar.txt	killed 2 of 2
+2026-12-27T01:21:20Z	instant-grammar	sync	711ea4a	af777d0dfa31426c	Read the for-me courtesy in strip_courtesy and link: one trailing for me, only with a word left, address branch only. Run passes 28 tests, scoped mutation 349-360 and 422-431 (2 each) caught after one survivor was closed with a test.	holds

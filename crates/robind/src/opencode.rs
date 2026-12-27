@@ -576,6 +576,11 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    const TEST_TUNE: Tune = Tune { start: Duration::from_secs(15), turn: Duration::from_secs(20) };
+    const PROMPT: &str = "POST /api/session/ses_1/prompt auth=yes";
+    const WAIT: &str = "POST /api/experimental/session/ses_1/wait auth=yes";
+    const INTERRUPT: &str = "POST /api/session/ses_1/interrupt auth=yes";
+
     #[derive(Default)]
     struct Items(Mutex<HashMap<String, String>>);
 
@@ -776,7 +781,7 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
                 move || Some(program.clone())
             }));
             let backend = OpenCodeBackend::new(hub.clone());
-            backend.tune(Tune { start: Duration::from_secs(15), turn: Duration::from_secs(20) });
+            backend.tune(TEST_TUNE);
             World { rec, keys, hub, backend }
         }
 
@@ -803,6 +808,37 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
 
     async fn ask(conv: &mut Box<dyn Conversation>, text: &str) -> Result<String, String> {
         conv.turn(json!([{"type": "text", "text": text}]), &mut |_| {}).await
+    }
+
+    async fn drop_turn_while_waiting(w: &World, conv: &mut Box<dyn Conversation>) {
+        // The client sends /wait only after the prompt is acknowledged. Once it is recorded,
+        // leaving select drops the pending ask.
+        tokio::select! {
+            biased;
+            result = ask(conv, "HANG") => {
+                panic!("turn returned before cancellation ({})", result.err().as_deref().unwrap_or("success"));
+            }
+            _ = tokio::time::sleep(TEST_TUNE.start + TEST_TUNE.turn) => {
+                panic!("fake OpenCode did not record {WAIT} before the cancellation deadline");
+            }
+            _ = async {
+                while !w.requests().iter().any(|line| line == WAIT) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+    }
+
+    fn assert_cancellation_requests(w: &World) {
+        let log = w.requests();
+        let session_posts: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|line| {
+                line.starts_with("POST /api/session/ses_1/") || line.starts_with("POST /api/experimental/session/ses_1/")
+            })
+            .collect();
+        assert_eq!(session_posts, [PROMPT, WAIT, INTERRUPT, PROMPT, WAIT]);
     }
 
     fn alive(pid: &str) -> bool {
@@ -990,10 +1026,9 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         let w = World::new("", "");
         w.consent("opencode");
         let mut conv = w.open("m").await.unwrap();
-        let slow = tokio::time::timeout(Duration::from_millis(600), ask(&mut conv, "HANG")).await;
-        assert!(slow.is_err(), "the turn was still waiting when its caller went away");
+        drop_turn_while_waiting(&w, &mut conv).await;
         assert!(conv.interrupt().await);
-        assert!(w.requests().iter().any(|l| l == "POST /api/session/ses_1/interrupt auth=yes"));
+        assert!(w.requests().iter().any(|l| l == INTERRUPT));
         assert!(conv.alive());
         // The late answer of the stopped question is in the session now. It is not this question's.
         assert_eq!(ask(&mut conv, "next").await.as_deref(), Ok("reply 2"));
@@ -1001,6 +1036,7 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         let before = w.requests().len();
         assert!(conv.interrupt().await);
         assert_eq!(w.requests().len(), before);
+        assert_cancellation_requests(&w);
     }
 
     #[tokio::test]
@@ -1008,11 +1044,9 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         let w = World::new("", "");
         w.consent("opencode");
         let mut conv = w.open("m").await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_millis(600), ask(&mut conv, "HANG")).await;
+        drop_turn_while_waiting(&w, &mut conv).await;
         assert_eq!(ask(&mut conv, "next").await.as_deref(), Ok("reply 2"));
-        let log = w.requests();
-        let (stop, ask_again) = (log.iter().position(|l| l.contains("/interrupt")).unwrap(), log.iter().rposition(|l| l.contains("/prompt")).unwrap());
-        assert!(stop < ask_again);
+        assert_cancellation_requests(&w);
     }
 
     #[tokio::test]

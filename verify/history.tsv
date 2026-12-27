@@ -1219,4 +1219,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:14:01Z	name-cost-resolution	mutate	f4ac414	f423e20faf4c357f	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/name-cost-resolution.txt	killed 4 of 4
 2026-12-27T20:23:44Z	wake-cost-dispatch	add	b18a4bf	de17f69a2dbda673	Sampled Engine inputs preserve speech and typed shortcut dispatch, save approval, room-talk refusal, board and screen routing, and app priority over a scheduled handoff.	unchecked
 2026-12-27T20:23:48Z	wake-cost-dispatch	run	b18a4bf	de17f69a2dbda673	exit 0, 56.8 s	holds
+2026-12-27T20:26:49Z	json-tabs-flow	add	a81b753	afdc13c8320c3a06	Only a matching result with a new safe focus in the original window can advance a JSON Tab series by one guarded key, within action and time limits. Interruptions, stale or unsafe outcomes and invalid replies cannot dispatch more keys.	unchecked
+2026-12-27T20:27:03Z	json-tabs-flow	run	a81b753	afdc13c8320c3a06	exit 0, 137.9 s	holds
 2026-12-27T20:29:42Z	wake-cost-dispatch	mutate	b18a4bf	de17f69a2dbda673	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/wake-cost-dispatch.txt	killed 4 of 4
+2026-12-27T20:30:13Z	json-tabs-flow	mutate	a81b753	afdc13c8320c3a06	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/json-tabs-flow.txt	killed 3 of 3

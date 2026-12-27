@@ -1,0 +1,20 @@
+[
+  {
+    "file": "crates/robind/src/hands/json_tabs.rs",
+    "find": "    if focus.secure || visited.contains(id) {",
+    "replace": "    if visited.contains(id) {",
+    "why": "Accept an after result that identifies a now-secure control."
+  },
+  {
+    "file": "crates/robind/src/hands/json_tabs.rs",
+    "find": "        if approval.is_some() {",
+    "replace": "        if approval.is_some() && self.task.as_ref().unwrap().actions == 0 {",
+    "why": "Ignore confirmation requirements on later presses."
+  },
+  {
+    "file": "crates/robind/src/hands/json_tabs.rs",
+    "find": "let progress = sc.zip(after).filter(|_| self.cfg.revision == t.tabs_settings)",
+    "replace": "let progress = sc.zip(after)",
+    "why": "Continue when settings were reapplied during the in-flight press."
+  }
+]

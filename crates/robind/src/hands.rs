@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod json_ink;
+mod json_tabs;
 mod lines;
 pub use json_ink::Ink;
 mod refinement;
@@ -509,7 +510,7 @@ pub fn answer_text(text: &str, cmd: &str) -> Option<String> {
 
 // MARK: model prompt and answer
 
-pub const SYSTEM: &str = r#"You are Robin's hands: you do a task on the user's Mac, one action per turn. Each turn you get a screenshot, the front window's accessibility elements, the goal (spoken, so a word may be misheard) and the steps done so far.
+pub const SYSTEM: &str = r#"You are Robin's hands: you do a task on the user's Mac, one action per turn except the checked Tab sequence below. Each turn you get a screenshot, the front window's accessibility elements, the goal (spoken, so a word may be misheard) and the steps done so far.
 Reply with ONE JSON object only, no prose, no code fences:
 {"say":"short status","action":{"kind":"press","el":"e12"},"done":false}
 Actions (one per turn):
@@ -532,6 +533,7 @@ For a move target or either drag endpoint, use an element id or a complete {"x":
 - {"kind":"ask","question":"Which repo should the issue go in?","options":["robin","notchling"]} ask the user one short question and wait for the answer
 To refresh the view, reply with only `{"action":{"kind":"look"}}`. Use `{"action":{"kind":"look","screenshot":true}}` when you need a picture and the user's settings allow it.
 To display a short message and continue the task, reply with only `{"action":{"kind":"say","text":"Choose Dark here."}}`. Keep the message to 300 plain characters. Wait for the next view after either action.
+When the user requests several Tab presses, reply with only `{"action":{"kind":"tabs","count":3}}` once per task. Use a whole number from 2 to the actions left. Robin checks each Tab separately on the current focus and stops if it cannot verify progress. Wait for the next view before saying done.
 For a temporary screen annotation, reply with only {"action":{...}}. Examples of the action:
 {"kind":"circle","el":"e1","label":"Start here"} or {"kind":"arrow","el":"e2","label":"Next"}
 {"kind":"box","el":"e3"} or {"kind":"box","x":40,"y":80,"w":120,"h":40}
@@ -706,6 +708,7 @@ pub enum Answer {
     Act { say: String, action: Action, done: bool, how: Option<Gesture> },
     Ink(Ink),
     View(ViewAction),
+    Tabs { count: u32 },
     Done { say: String },
     /// `missing`: what the planner could not tell ("which repo"), for the card.
     Fail { reason: String, missing: Option<String> },
@@ -928,6 +931,7 @@ pub fn parse_answer(text: &str) -> Result<Answer, String> {
     match json_ink::strict_action_in_reply(raw, rest) {
         Some(json_ink::StrictAction::Ink) => return json_ink::parse(text).map(Answer::Ink).map_err(String::from),
         Some(json_ink::StrictAction::View) => return parse_view_action(text),
+        Some(json_ink::StrictAction::Tabs) => return json_tabs::parse(text),
         None => {}
     }
     let whole_reply = || {
@@ -1395,6 +1399,8 @@ struct Task {
     /// The look the model plans on is stale since this input. The answer then waits in `held` for a new look.
     stale: Option<f64>,
     held: Option<Result<Answer, String>>,
+    tabs: json_tabs::State,
+    tabs_settings: u64,
     label: String,
     /// The last action's result, kept until the next action: a plan that has to be redone still sees it.
     data: Option<String>,
@@ -1487,8 +1493,8 @@ pub struct Hands {
     looked_up: Option<Instant>,
     /// The last drafts `mail.compose` made (RAM only): the id, and the recipient and subject for the card that sends it.
     drafts: Vec<(String, Value)>,
-    /// Lines mode and the settings it reads.
-    cfg: lines::Config,
+    /// Planner settings and their current revision.
+    cfg: json_tabs::Settings,
     /// What the OK card says about a spoken yes, and the line that tells the planner which language to answer in
     /// (tongues.rs). English: the card and the prompt keep every byte.
     voice_card: crate::tongues::CardWords,
@@ -1776,7 +1782,7 @@ impl Task {
             Err(_) | Ok(Answer::Act { action: Action::OpenApp { .. }, .. }) => true,
             // A point in the picture: the elements do not tell what a canvas or a page shows there now.
             Ok(Answer::Act { action: Action::Click { el, .. }, .. }) => same && el.as_ref().and_then(|e| self.element(e)).is_some_and(|e| is_control(&e.role)),
-            Ok(Answer::Act { action: Action::Move { .. } | Action::Drag { .. }, .. } | Answer::Ink(_) | Answer::View(_)) => false,
+            Ok(Answer::Act { action: Action::Move { .. } | Action::Drag { .. }, .. } | Answer::Ink(_) | Answer::View(_) | Answer::Tabs { .. }) => false,
             Ok(_) => same,
         }
     }
@@ -1943,6 +1949,9 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Op
             };
             text += &format!("{}. {} {result}\n", i + 1, st.kind);
         }
+    }
+    if matches!(t.tabs, json_tabs::State::Spent) {
+        text += "A checked Tab sequence already started. Use the new view and do not replay the sequence.\n";
     }
     if t.note.is_some() {
         text += "Your last answer could not be used. Answer with one valid action.\n";
@@ -2301,7 +2310,7 @@ impl Hands {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
             rules: Arc::default(), me: Arc::default(), app_notes: Arc::default(), app_live: None, front_app: None, project_names: Arc::default(), subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
-            states: vec![], state: None, models: [None, None], cfg: lines::Config::default(),
+            states: vec![], state: None, models: [None, None], cfg: Default::default(),
             live: None, looked_up: None, drafts: vec![], voice_card: Default::default(), answer_line: None,
         }
     }
@@ -2421,6 +2430,9 @@ impl Hands {
     /// would go on by itself, or when Robin's text field lets go, waits for "go on" when the user went to another app.
     pub fn set_front_app(&mut self, now: f64, app: Option<String>) -> Vec<Out> {
         let before = std::mem::replace(&mut self.front_app, app);
+        if let Some(t) = self.task.as_mut().filter(|t| t.tabs.in_flight()) {
+            t.front_moved |= before != self.front_app;
+        }
         let mut out = vec![];
         if self.task.is_some() && self.ignored(self.front_app.as_deref()) {
             self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
@@ -2569,6 +2581,7 @@ impl Hands {
         if t.actions >= STRONG_AFTER {
             t.tier = Tier::Strong;
         }
+        t.tabs_settings = self.cfg.revision;
         t.tier_max = t.tier_max.max(t.tier);
         t.attempt += 1;
         let content = plan_content(t, sc, &self.me, &self.tools, self.answer_line.as_deref(), note.as_ref().map(|(_, n)| n.as_str()));
@@ -2705,6 +2718,8 @@ impl Hands {
                     history: if is_quick { None } else { self.history.take() },
                     no_heavy: !is_quick && std::mem::take(&mut self.no_heavy),
                     run: None,
+                    tabs: Default::default(),
+                    tabs_settings: self.cfg.revision,
                     refinement: None,
                     dictated_edit: None,
                     draft_claim: false,
@@ -2777,6 +2792,7 @@ impl Hands {
     fn steer(&mut self, now: f64, text: &str, trust: Trust, out: &mut Vec<Out>) {
         let text = cut(text.trim(), MAX_TEXT);
         let Some(t) = self.task.as_mut().filter(|_| !text.is_empty()) else { return };
+        t.tabs.interrupt();
         if trust != Trust::User {
             t.trust = Trust::Untrusted;
         } else if t.draft_claim && !continues_goal(&text) && !asks_to_deliver(&text) {
@@ -3269,6 +3285,7 @@ impl Hands {
             Err(e) => self.bad_answer(now, &e, out),
             Ok(Answer::Ink(ink)) => self.on_ink(now, ink, out),
             Ok(Answer::View(action)) => self.on_view_action(now, action, out),
+            Ok(Answer::Tabs { count }) => self.on_tabs(now, count, out),
             Ok(Answer::Ask { question, options }) => self.ask(now, question, options, out),
             Ok(Answer::Act { action: Action::Handoff { to, why }, .. }) => self.suggest_handoff(now, to, why, out),
             Ok(Answer::Heavy { why, kind }) => {
@@ -3722,14 +3739,15 @@ impl Hands {
     /// Checks an action by rules.md as it is now. None: it must not run, and the task has ended or plans again.
     fn judged(&mut self, now: f64, action: Action, out: &mut Vec<Out>) -> Option<(Planned, Option<Why>)> {
         self.reread_rules();
-        if let Some(sc) = self.task.as_ref().and_then(|t| t.screen.as_ref())
-            .filter(|sc| sc.snapshot.as_deref() == Some(crate::ipc::FRONT_WINDOW_SNAPSHOT))
-        {
-            if self.ignored(sc.front_app.as_deref()) || sc.names.iter().any(|name| self.ignored(Some(name))) {
+        if let Some((t, sc)) = self.task.as_ref().and_then(|t| Some((t, t.screen.as_ref()?))) {
+            let front_window = sc.snapshot.as_deref() == Some(crate::ipc::FRONT_WINDOW_SNAPSHOT);
+            if (front_window || t.tabs.in_flight())
+                && (self.ignored(sc.front_app.as_deref()) || sc.names.iter().any(|name| self.ignored(Some(name))))
+            {
                 self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), out);
                 return None;
             }
-            if !self.rules_allow_front_window() {
+            if front_window && !self.rules_allow_front_window() {
                 self.look(now, out);
                 return None;
             }
@@ -3904,6 +3922,8 @@ impl Hands {
                 // Older replies lack a process id.
                 let mut expect = if t.run.is_some() {
                     Some(Box::new(lines::expect_for(t, &p.wire, &p.label)))
+                } else if t.tabs.in_flight() {
+                    Some(Box::new(t.tabs_expect()))
                 } else if matches!(a, Action::Move { .. } | Action::Drag { .. }) {
                     let sc = t.screen.as_ref().unwrap();
                     Some(Box::new(crate::ipc::Expect { pid: sc.pid, window: sc.window, ..Default::default() }))
@@ -3953,7 +3973,9 @@ impl Hands {
         if act != id {
             return out;
         }
-        if (t.ln.reopen.is_some() || json_settle.is_some()) && now >= t.deadline {
+        if (t.ln.reopen.is_some() || json_settle.is_some()) && now >= t.deadline
+            || t.tabs.in_flight() && now >= t.deadline.min(t.budget_end)
+        {
             return self.tick(now);
         }
         let settle = json_settle.take().filter(|_| ok && error.is_none() && data.is_none_or(Value::is_null) && !t.front_moved);
@@ -4013,7 +4035,12 @@ impl Hands {
             }
             return out;
         }
-        self.after_act(now, wait, ok && kind == "open_app", settle, &mut out);
+        if t.tabs.in_flight() {
+            let proof = after.filter(|_| ok && error.is_none() && data.is_none_or(Value::is_null));
+            self.after_tab(now, wait, proof, &mut out);
+        } else {
+            self.after_act(now, wait, ok && kind == "open_app", settle, &mut out);
+        }
         out
     }
 
@@ -4021,10 +4048,14 @@ impl Hands {
     fn after_act(&mut self, now: f64, wait: f64, opened: bool, settle: Option<crate::ipc::Settle>, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
         t.record_dropped_action();
+        let tabs_interrupted = t.tabs.interrupted();
+        if tabs_interrupted {
+            t.tabs = json_tabs::State::Spent;
+        }
         if let Some((kind, at, away)) = t.pause_after_act.take() {
             t.paused_by.push(kind);
             // What the action did still gets its time to show.
-            let rests = is_nudge(kind) || t.ln.on && self.cfg.take_over == crate::settings::TakeOver::Resume && matches!(kind, "click" | "key");
+            let rests = is_nudge(kind) || (t.ln.on || tabs_interrupted) && self.cfg.take_over == crate::settings::TakeOver::Resume && matches!(kind, "click" | "key");
             let resume_at = if rests && !away { t.after_nudge((at + QUIET_MS).max(now + wait)) } else { None };
             t.drop_batch();
             t.pause(now, resume_at, out);
@@ -4071,7 +4102,7 @@ impl Hands {
             "scroll" => "scroll",
             "click" => "click",
             // Esc pauses in every `take_over` mode: the one key that `off` does not take as a click or key.
-            _ if esc && self.task.as_ref().is_some_and(|t| t.run.is_some()) => "esc",
+            _ if esc && self.task.as_ref().is_some_and(|t| t.run.is_some() || t.tabs.in_flight()) => "esc",
             _ => "key",
         };
         self.interrupt(now, kind, &mut out);
@@ -4088,6 +4119,16 @@ impl Hands {
             return;
         }
         let Some(t) = self.task.as_mut() else { return };
+        if t.tabs.interrupt() && self.cfg.take_over == crate::settings::TakeOver::Off
+            && matches!(kind, "pointer" | "scroll" | "click" | "key")
+        {
+            if matches!(kind, "click" | "key") {
+                if let Phase::Act { act, .. } = &t.phase {
+                    send(out, Outgoing::ActCancel { id: act.clone() });
+                }
+            }
+            return;
+        }
         let nudge = is_nudge(kind);
         match &mut t.phase {
             // The action in flight finishes, nothing new starts. A click or key outweighs the pointer that led to it.
@@ -4201,7 +4242,11 @@ impl Hands {
                     st.unknown = unknown; // it may still happen: never repeat it blindly
                     st.error = Some("no answer from the app".into());
                 }
-                self.after_act(now, wait, false, None, &mut out);
+                if t.tabs.in_flight() {
+                    self.after_tab(now, wait, None, &mut out);
+                } else {
+                    self.after_act(now, wait, false, None, &mut out);
+                }
             }
             Phase::Settle { .. } => self.look(now, &mut out),
             Phase::Approve { .. } => self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), &mut out),
@@ -4310,6 +4355,329 @@ mod tests {
 
     fn json_view_reply(h: &mut Hands, job: &Job, now: f64, text: &str) -> Vec<Out> {
         h.on_model_done(now, &job.id, job.attempt, Ok(text.into()))
+    }
+
+    const TABS_REPLY: &str = r#"{"action":{"kind":"tabs","count":3}}"#;
+
+    fn tabs_start(h: &mut Hands, trust: Trust, change: impl FnOnce(&mut Screen)) -> (Screen, Job) {
+        h.set_front_app(990.0, Some("Mail".into()));
+        let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "Press Tab three times".into(), speech_end: None, trust });
+        let mut els: Vec<_> = [
+            ("e1", "AXTextField", "Subject"),
+            ("e2", "AXTextField", "Recipient"),
+            ("e3", "AXButton", "Send"),
+            ("e4", "AXButton", "Attach"),
+        ].into_iter().map(|(id, role, label)| {
+            let mut e = el(id, role, label, 160.0, 100.0);
+            e.focused = id == "e1";
+            e
+        }).collect();
+        let mut menu = el("e5", "AXMenuBarItem", "File", 160.0, 0.0);
+        menu.layer = crate::ipc::Layer::Menubar;
+        els.push(menu);
+        let mut sc = screen(&cap(&start), els);
+        sc.task = Some(sc.id.split_once('.').unwrap().0.into());
+        sc.pid = Some(12);
+        sc.window = Some(34);
+        sc.focused_role = Some("AXTextField".into());
+        change(&mut sc);
+        let job = json_view_next(h, 1050.0, &sc);
+        (sc, job)
+    }
+
+    fn tabs_after(sc: &Screen, index: usize) -> crate::ipc::After {
+        let e = &sc.elements[index];
+        crate::ipc::After {
+            pid: sc.pid, app: sc.front_app.clone(), window: sc.window, title: sc.window_title.clone(),
+            focus: Some(crate::ipc::AfterFocus {
+                id: Some(e.id.clone()), role: e.role.clone(), label: Some(e.label.clone()),
+                text: e.role == "AXTextField", secure: e.secure,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn tabs_sent(out: &[Out], sc: &Screen, step: u32, index: usize) -> String {
+        let mut actions = out.iter().filter_map(|o| match o {
+            Out::Send(Outgoing::Act { id, task, step, snapshot, action, expect }) => Some((id, task, step, snapshot, action, expect)),
+            _ => None,
+        });
+        let (id, task, actual_step, snapshot, action, expect) = actions.next().expect("one checked key");
+        assert!(actions.next().is_none());
+        let e = &sc.elements[index];
+        assert_eq!(*actual_step, step);
+        assert_eq!(Some(task), sc.task.as_ref());
+        assert_eq!(id, &format!("{task}.{step}"));
+        assert_eq!(snapshot, &sc.snapshot);
+        assert_eq!(action, &json!({"kind":"key","keys":"tab","into":e.id}));
+        assert_eq!(expect.as_deref(), Some(&crate::ipc::Expect {
+            pid: sc.pid, window: sc.window,
+            focus: Some(crate::ipc::ExpectFocus { role: e.role.clone(), label: e.label.clone() }),
+            ..Default::default()
+        }));
+        id.clone()
+    }
+
+    #[test]
+    fn json_tabs_dispatches_only_one_checked_key_per_fresh_result_and_relooks() {
+        let mut h = hands();
+        let (mut sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+        assert!(job.content.to_string().contains("Press Tab three times"));
+        assert!(SYSTEM.contains(TABS_REPLY) && parse_answer(TABS_REPLY).is_ok());
+        let mut out = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+        for step in 1..=3 {
+            let id = tabs_sent(&out, &sc, step, step as usize - 1);
+            let after = tabs_after(&sc, step as usize);
+            let now = 1100.0 + 10.0 * f64::from(step);
+            assert!(h.on_act_done(now - 1.0, "h1.0", true, None, None, Some(&after)).is_empty());
+            out = h.on_act_done(now, &id, true, None, None, Some(&after));
+            assert!(h.on_act_done(now + 1.0, &id, true, None, None, Some(&after)).is_empty());
+            assert!(h.take_jobs().is_empty());
+        }
+        assert!(act(&out).is_none());
+        sc.id = cap(&out);
+        sc.snapshot = Some("s2".into());
+        sc.elements[0].focused = false;
+        sc.elements[3].focused = true;
+        sc.focused_role = Some(sc.elements[3].role.clone());
+        let next = json_view_next(&mut h, 1150.0, &sc);
+        assert!(next.content.to_string().contains("3. key ok"));
+        let out = json_view_reply(&mut h, &next, 1160.0, TABS_REPLY);
+        assert!(act(&out).is_none());
+        let next = h.take_jobs().pop().unwrap();
+        let done = json_view_reply(&mut h, &next, 1170.0, r#"{"done":true}"#);
+        assert_eq!(task_rec(&done).unwrap()["steps"], 3);
+    }
+
+    #[test]
+    fn json_tabs_refuses_malformed_mixed_or_out_of_range_envelopes() {
+        let invalid = [
+            r#"{"action":{"kind":"tabs"}}"#,
+            r#"{"action":{"kind":"tabs","count":0}}"#,
+            r#"{"action":{"kind":"tabs","count":1}}"#,
+            r#"{"action":{"kind":"tabs","count":-2}}"#,
+            r#"{"action":{"kind":"tabs","count":2.0}}"#,
+            r#"{"action":{"kind":"tabs","count":"3"}}"#,
+            r#"{"action":{"kind":"tabs","count":65536}}"#,
+            r#"{"action":{"kind":"tabs","count":3,"keys":"tab"}}"#,
+            r#"{"action":{"kind":"tabs","count":3,"count":2}}"#,
+            r#"{"action":{"kind":"tabs","kind":"key","count":3,"keys":"tab"}}"#,
+            r#"{"action":{"kind":"tabs","count":3},"action":{"kind":"key","keys":"tab"}}"#,
+            r#"{"action":{"kind":"tabs","count":3},"done":true}"#,
+            r#"{"\u0061ction":{"kind":"tabs","count":3}}"#,
+            r#"{"action":{"k\u0069nd":"tabs","count":3}}"#,
+            r#"{"action":{"kind":"tabs","\u0063ount":3}}"#,
+            r#"{"action":{"kind":"tab\u0073","count":3}}"#,
+            r#"{"action":{"kind":"tabs","count":3}"#,
+            r#"{"action":{"kind":"key","keys":"tab"}} {"action":{"kind":"tabs","count":3}}"#,
+            r#"{"action":{"kind":"tabs","count":3}} {"action":{"kind":"key","keys":"tab"}}"#,
+            r#"prefix {"action":{"kind":"tabs","count":3}}"#,
+            r#"[{"action":{"kind":"tabs","count":3}}]"#,
+        ];
+        for reply in invalid {
+            assert!(parse_answer(reply).is_err(), "{reply}");
+        }
+        assert!(parse_answer(r#"{"action":{"kind":"tabs","count":2}}"#).is_ok());
+        assert!(parse_answer(&TABS_REPLY.replace(":3", &format!(":{MAX_ACTIONS}"))).is_ok());
+        assert!(parse_answer(&TABS_REPLY.replace(":3", &format!(":{}", MAX_ACTIONS + 1))).is_err());
+
+        let mut h = hands();
+        let (_, mut job) = tabs_start(&mut h, Trust::User, |_| {});
+        for (i, reply) in invalid.into_iter().take(4).enumerate() {
+            let out = json_view_reply(&mut h, &job, 1100.0 + i as f64, reply);
+            assert!(act(&out).is_none() && choice_id(&out).is_none());
+            if i < 3 {
+                job = h.take_jobs().pop().expect("retry");
+            } else {
+                assert_eq!(task_rec(&out).unwrap()["why"], "model");
+                assert!(h.take_jobs().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn json_tabs_requires_an_uncut_task_screen_with_one_safe_focus() {
+        let changes: [fn(&mut Screen); 13] = [
+            |s| s.task = None,
+            |s| s.snapshot = None,
+            |s| s.pid = None,
+            |s| s.window = None,
+            |s| s.cut = true,
+            |s| s.elements_cut = true,
+            |s| s.alert = true,
+            |s| s.elements[0].dialog = Some("Sheet".into()),
+            |s| s.elements[4].layer = crate::ipc::Layer::Menu,
+            |s| s.elements[0].secure = true,
+            |s| s.elements[1].focused = true,
+            |s| s.elements[0].focused = false,
+            |s| s.elements[1].label = s.elements[0].label.clone(),
+        ];
+        for change in changes {
+            let mut h = hands();
+            let (_, job) = tabs_start(&mut h, Trust::User, change);
+            let out = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+            assert!(act(&out).is_none() && task_rec(&out).is_some());
+        }
+    }
+
+    #[test]
+    fn json_tabs_stops_on_unproved_progress_or_action_failure() {
+        use crate::ipc::{After, Layer};
+        let changes: [fn(&mut After); 13] = [
+            |a| a.pid = None,
+            |a| a.app = Some("Notes".into()),
+            |a| a.window = Some(35),
+            |a| a.title = Some("Different".into()),
+            |a| a.layer = Layer::Menu,
+            |a| a.dialog = Some(String::new()),
+            |a| a.focus = None,
+            |a| a.focus.as_mut().unwrap().id = None,
+            |a| a.focus.as_mut().unwrap().id = Some("e98".into()),
+            |a| a.focus.as_mut().unwrap().role = "AXSecureTextField".into(),
+            |a| a.focus.as_mut().unwrap().secure = true,
+            |a| a.focus.as_mut().unwrap().label = None,
+            |a| a.focus.as_mut().unwrap().label = Some("Different".into()),
+        ];
+        for index in 0..changes.len() + 6 {
+            let mut h = hands();
+            let (sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+            let start = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+            let id = tabs_sent(&start, &sc, 1, 0);
+            let mut after = tabs_after(&sc, 1);
+            let out = if let Some(change) = changes.get(index) {
+                change(&mut after);
+                h.on_act_done(1110.0, &id, true, None, None, Some(&after))
+            } else {
+                match index - changes.len() {
+                    0 => h.on_act_result(1110.0, &id, true, None, None),
+                    1 => h.on_act_done(1110.0, &id, false, Some("unknown"), None, Some(&after)),
+                    2 => h.on_act_done(1110.0, &id, false, Some("changed"), None, Some(&after)),
+                    3 => h.on_act_done(1110.0, &id, true, None, Some(&json!({})), Some(&after)),
+                    4 => h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 0))),
+                    _ => h.on_act_done(1100.0 + ACT_WAIT_MS, &id, true, None, None, Some(&after)),
+                }
+            };
+            assert!(act(&out).is_none() && task_rec(&out).is_some(), "sample {index}");
+            assert!(h.on_act_done(1101.0 + ACT_WAIT_MS, &id, true, None, None, Some(&after)).is_empty());
+        }
+
+        let mut h = hands();
+        let (sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+        let first = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+        let id = tabs_sent(&first, &sc, 1, 0);
+        let second = h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 1)));
+        let id = tabs_sent(&second, &sc, 2, 1);
+        let out = h.on_act_done(1120.0, &id, true, None, None, Some(&tabs_after(&sc, 0)));
+        assert!(act(&out).is_none() && task_rec(&out).is_some());
+    }
+
+    #[test]
+    fn json_tabs_rechecks_policy_before_each_press_and_respects_budget() {
+        let mut h = hands();
+        h.set_context(Arc::new(Rules::parse("## Ask first\n- send\n")), Arc::default());
+        let (sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+        let first = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+        let id = tabs_sent(&first, &sc, 1, 0);
+        // The next focus changes the rule classification of the same key.
+        let out = h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 2)));
+        assert!(act(&out).is_none() && choice_id(&out).is_none());
+        assert_eq!(task_rec(&out).unwrap()["why"], "tabs_needs_single");
+
+        let mut h = hands();
+        let (sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+        let first = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+        let id = tabs_sent(&first, &sc, 1, 0);
+        h.set_context(Arc::new(Rules::parse("## Never\n- press tab\n")), Arc::default());
+        let out = h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 1)));
+        assert!(act(&out).is_none() && choice_id(&out).is_none());
+        assert_eq!(task_rec(&out).unwrap()["why"], "rule");
+
+        let mut h = hands();
+        let (_, job) = tabs_start(&mut h, Trust::Untrusted, |_| {});
+        let out = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+        assert!(act(&out).is_none() && choice_id(&out).is_none());
+        assert_eq!(task_rec(&out).unwrap()["why"], "tabs_needs_single");
+
+        let mut h = hands();
+        let (mut sc, mut job) = tabs_start(&mut h, Trust::User, |_| {});
+        for i in 0..MAX_ACTIONS - 2 {
+            let now = 1100.0 + 20.0 * f64::from(i);
+            sc.id = cap(&json_view_reply(&mut h, &job, now, r#"{"action":{"kind":"look"}}"#));
+            job = json_view_next(&mut h, now + 10.0, &sc);
+        }
+        let out = json_view_reply(&mut h, &job, 1500.0, TABS_REPLY);
+        assert!(act(&out).is_none());
+        assert_eq!(task_rec(&out).unwrap()["why"], "limit");
+
+        let mut h = hands();
+        let (mut sc, mut job) = tabs_start(&mut h, Trust::User, |_| {});
+        for i in 1..=4 {
+            let now = 1000.0 + f64::from(i) * 29_000.0;
+            sc.id = cap(&json_view_reply(&mut h, &job, now, r#"{"action":{"kind":"look"}}"#));
+            job = json_view_next(&mut h, now + 10.0, &sc);
+        }
+        let cutoff = 1000.0 + MAX_MS;
+        let first = json_view_reply(&mut h, &job, cutoff - 1.0, TABS_REPLY);
+        let id = tabs_sent(&first, &sc, 5, 0);
+        let out = h.on_act_done(cutoff, &id, true, None, None, Some(&tabs_after(&sc, 1)));
+        assert!(act(&out).is_none());
+        assert_eq!(task_rec(&out).unwrap()["why"], "time");
+    }
+
+    #[test]
+    fn json_tabs_never_continues_after_takeover_steer_settings_or_task_change() {
+        for event in 0..11 {
+            let mut h = hands();
+            let (sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+            let first = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+            let id = tabs_sent(&first, &sc, 1, 0);
+            let out = match event {
+                0 => h.on_user_input(1101.0, "pointer", None),
+                1 => h.on_user_input(1101.0, "click", None),
+                2 => h.on_hook(1101.0, &Hook::Pause),
+                3 => h.on_hook(1101.0, &Hook::Steer { text: "Use a different field".into(), trust: Trust::User }),
+                4 => h.on_hook(1101.0, &Hook::Stop),
+                5 => h.on_hook(1101.0, &Hook::Start { utt: 2, goal: "Read the form".into(), speech_end: None, trust: Trust::User }),
+                6 => h.set_front_app(1101.0, Some("Notes".into())),
+                7 => h.set_front_app(1101.0, None),
+                8 => {
+                    h.set_screenshots(crate::settings::Screenshots::Never);
+                    h.set_screenshots(crate::settings::Screenshots::Auto);
+                    vec![]
+                }
+                9 => h.on_disconnect(1101.0),
+                _ => h.on_bar(1101.0, true),
+            };
+            let result = h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 1)));
+            assert!(act(&out).is_none() && act(&result).is_none(), "sample {event}");
+            assert!(h.on_act_done(1120.0, &id, true, None, None, Some(&tabs_after(&sc, 1))).is_empty());
+        }
+    }
+
+    #[test]
+    fn json_tabs_applies_takeover_mode_without_resuming_the_series() {
+        use crate::settings::TakeOver;
+        for mode in [TakeOver::Wait, TakeOver::Resume, TakeOver::Off] {
+            let mut h = hands();
+            h.set_take_over(mode);
+            let (mut sc, job) = tabs_start(&mut h, Trust::User, |_| {});
+            let first = json_view_reply(&mut h, &job, 1100.0, TABS_REPLY);
+            let id = tabs_sent(&first, &sc, 1, 0);
+            let input = h.on_user_input(1101.0, "key", Some("tab"));
+            assert_eq!(sends(&input).iter().any(|m| matches!(m, Outgoing::ActCancel { id: cancelled } if cancelled == &id)), mode == TakeOver::Off);
+            let out = h.on_act_done(1110.0, &id, true, None, None, Some(&tabs_after(&sc, 1)));
+            assert!(act(&out).is_none());
+            assert_eq!(h.mode(), if mode == TakeOver::Off { Mode::Running } else { Mode::Paused });
+            let resumed = if mode == TakeOver::Wait {
+                h.on_hook(1110.0 + STEP_WAIT_MS, &Hook::Resume)
+            } else {
+                h.tick(if mode == TakeOver::Off { 1110.0 + STEP_WAIT_MS } else { (1101.0 + QUIET_MS).max(1110.0 + STEP_WAIT_MS) })
+            };
+            sc.id = cap(&resumed);
+            let job = json_view_next(&mut h, 1110.0 + QUIET_MS + STEP_WAIT_MS, &sc);
+            assert!(job.content.to_string().contains("do not replay the sequence"));
+            assert!(act(&json_view_reply(&mut h, &job, 1111.0 + QUIET_MS + STEP_WAIT_MS, TABS_REPLY)).is_none());
+        }
     }
 
     #[test]

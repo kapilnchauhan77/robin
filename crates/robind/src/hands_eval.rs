@@ -255,18 +255,21 @@ impl Plan {
     pub fn verdicts(&mut self, answer: &str) -> Vec<String> {
         let parsed = hands::parse_answer(answer);
         let out = self.hands.on_model_done(0.0, &self.job.id, self.job.attempt, Ok(answer.to_string()));
+        let tabs = matches!(&parsed, Ok(Answer::Tabs { .. }));
         let line = match &parsed {
             Err(e) => return vec![format!("(not understood: {e:?})")],
             Ok(Answer::Act { action, .. }) => format!("{action:?}"),
             Ok(Answer::Ink(ink)) => format!("overlay {}", ink.kind()),
             Ok(Answer::View(hands::ViewAction::Look { screenshot })) => if *screenshot { "look screenshot" } else { "look" }.into(),
             Ok(Answer::View(hands::ViewAction::Say { .. })) => "say".into(),
+            Ok(Answer::Tabs { count }) => format!("tabs × {count}"),
             Ok(Answer::Done { .. }) => return vec!["done".into()],
             Ok(Answer::Fail { reason, .. }) => return vec![format!("gives up: {reason:?}")],
             Ok(Answer::Ask { question, .. }) => return vec![format!("asks you: {question:?}")],
             Ok(Answer::Heavy { why, .. }) => return vec![format!("offers a job: {why:?}")],
         };
         let sent = out.iter().find_map(|o| match o {
+            Out::Send(Outgoing::Act { .. }) if tabs => Some("first Tab allowed; later presses need a new checked focus".to_string()),
             Out::Send(Outgoing::Act { .. }) => Some("allowed".to_string()),
             Out::Send(Outgoing::Ink { .. } | Outgoing::ClearInk) => Some("allowed".to_string()),
             Out::Send(Outgoing::ChoiceCard { text, .. }) => Some(format!("needs your OK: {text:?}")),
@@ -276,6 +279,7 @@ impl Plan {
         let verdict = match sent.or_else(|| ended(&out).map(|why| format!("refused: {why}"))) {
             Some(v) => v,
             None if again => "not possible here, the model is asked again".into(),
+            None if tabs => "no Tab dispatched".into(),
             // A wait: nothing is sent and the task goes on.
             None => "allowed".into(),
         };
@@ -433,6 +437,21 @@ mod tests {
         assert!(says(r#"{"say":"","action":{"kind":"wait","ms":500}}"#).ends_with("->  allowed"));
         assert_eq!(says(r#"{"done":true,"say":"ok"}"#), "done");
         assert!(says("press the button").starts_with("(not understood"));
+    }
+
+    #[test]
+    fn json_tabs_dry_run_only_reports_the_first_press_as_allowed() {
+        let verdict = |screen| {
+            let hands = Hands::new(crate::apps::AppIndex::from_entries(vec![]));
+            Plan::start(hands, "Press Tab three times", screen).unwrap()
+                .verdicts(r#"{"action":{"kind":"tabs","count":3}}"#)
+        };
+        let task_screen = Screen {
+            task: Some("h1".into()), snapshot: Some("s1".into()), pid: Some(12), window: Some(34),
+            ..screen()
+        };
+        assert_eq!(verdict(task_screen), ["tabs × 3  ->  first Tab allowed; later presses need a new checked focus"]);
+        assert_eq!(verdict(screen()), ["tabs × 3  ->  refused: tabs_focus"]);
     }
 
     #[test]

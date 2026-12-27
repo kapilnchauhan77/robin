@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: bash verify/json-tabs-check.sh all
+# defect: crates/robind/src/hands/json_tabs.rs:125 edit: Accept an after result that identifies a now-secure control.
+# exit: 101
+# digest: 80f99748d4cc3fbd
+FAIL  json-tabs-flow. a planted defect made the check fail at crates/robind/src/hands/json_tabs.rs:125: edit: Accept an after result that identifies a now-secure control. (exit 101)
+Predator hands tabs32 2026-12-27T20:29:39Z logs/hands.cyMS5C
+    Finished `test` profile [unoptimized] target(s) in 10.05s
+test hands::tests::json_tabs_stops_on_unproved_progress_or_action_failure ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 1775 filtered out; finished in 0.06s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m10.226s
+user	0m0.003s
+sys	0m0.004s
+thread 'hands::tests::json_tabs_stops_on_unproved_progress_or_action_failure' (294) panicked at crates/robind/src/hands.rs:4560:13:
+sample 10
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::json_tabs_stops_on_unproved_progress_or_action_failure
+
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 1775 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m10.226s
+user	0m0.003s
+sys	0m0.004s
+Remote hands exited 101

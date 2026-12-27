@@ -53,11 +53,13 @@ fn find_field(text: &str, key: &str, classify: impl Fn(&str) -> Option<StrictAct
 pub(super) enum StrictAction {
     Ink,
     View,
+    Tabs,
 }
 
 fn classify_kind(kind: &str) -> Option<StrictAction> {
     match kind.trim() {
         "look" | "say" => Some(StrictAction::View),
+        "tabs" => Some(StrictAction::Tabs),
         kind if KINDS.contains(&kind) => Some(StrictAction::Ink),
         _ => None,
     }

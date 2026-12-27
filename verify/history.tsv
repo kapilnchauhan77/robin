@@ -1214,3 +1214,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:04:00Z	phrase-cost-dispatch	run	8b16e1c	ec8efea62fc87717	exit 0, 39.9 s	holds
 2026-12-27T20:08:31Z	phrase-cost-dispatch	mutate	8b16e1c	ec8efea62fc87717	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/phrase-cost-dispatch.txt	killed 4 of 4
 2026-12-27T20:09:02Z	phrase-cost-dispatch	sync	8b16e1c	ec8efea62fc87717	Read all four focused failures on Predator for the changed exit, topic, history and provider checks. The three sampled cases and eight neighboring regressions passed. The release comparison preserved all 200 outcomes.	holds
+2026-12-27T20:26:49Z	json-tabs-flow	add	a81b753	afdc13c8320c3a06	Only a matching result with a new safe focus in the original window can advance a JSON Tab series by one guarded key, within action and time limits. Interruptions, stale or unsafe outcomes and invalid replies cannot dispatch more keys.	unchecked
+2026-12-27T20:27:03Z	json-tabs-flow	run	a81b753	afdc13c8320c3a06	exit 0, 137.9 s	holds
+2026-12-27T20:30:13Z	json-tabs-flow	mutate	a81b753	afdc13c8320c3a06	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/json-tabs-flow.txt	killed 3 of 3

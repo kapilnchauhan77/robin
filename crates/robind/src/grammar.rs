@@ -183,27 +183,37 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     None
 }
 
-/// Damerau-Levenshtein distance (optimal string alignment) over chars.
+#[cfg(test)]
 fn distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
+    distance_with_rows(&a, b, &mut Vec::new())
+}
+
+/// Optimal string alignment needs only the current row and two preceding rows.
+fn distance_with_rows(a: &[char], b: &str, rows: &mut Vec<usize>) -> usize {
+    let width = a.len() + 1;
+    rows.resize(3 * width, 0);
+    let (mut previous, rest) = rows.split_at_mut(width);
+    let (mut older, mut current) = rest.split_at_mut(width);
+    for (j, cell) in previous.iter_mut().enumerate() {
         *cell = j;
     }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let c = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + c);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+
+    let mut previous_char = None;
+    for (i, b_char) in b.chars().enumerate() {
+        current[0] = i + 1;
+        for j in 1..width {
+            let cost = usize::from(a[j - 1] != b_char);
+            current[j] = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
+            if j > 1 && a[j - 2] == b_char && previous_char == Some(a[j - 1]) {
+                current[j] = current[j].min(older[j - 2] + 1);
             }
         }
+        std::mem::swap(&mut older, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+        previous_char = Some(b_char);
     }
-    d[a.len()][b.len()]
+    previous[a.len()]
 }
 
 const FUZZY_MIN_LEN: usize = 5;
@@ -214,36 +224,50 @@ fn near_miss(target: &str, index: &AppIndex) -> Option<Resolved> {
     if target_len < FUZZY_MIN_LEN {
         return None;
     }
-    // Installed apps first so that an app and a site with the same name count once, as an app.
-    let mut cands: Vec<(String, Resolved)> = index
-        .entries()
-        .iter()
-        .map(|e| (e.norm.clone(), Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: false }))
-        .collect();
-    for (key, name, url) in sites::SITES {
-        if !cands.iter().any(|c| c.0 == *key) {
-            cands.push((key.to_string(), Resolved::OpenUrl { name: (*name).into(), url: (*url).into(), exact: false }));
+    enum Candidate<'a> {
+        App(&'a crate::apps::AppEntry),
+        Site { name: &'static str, url: &'static str },
+    }
+
+    let apps = index.entries().iter().map(|e| (e.norm.as_str(), Candidate::App(e)));
+    let sites = sites::SITES.iter().map(|&(key, name, url)| (key, Candidate::Site { name, url }));
+    let mut target_chars = None;
+    let mut rows = Vec::new();
+    let mut best = None;
+    let mut runner_up = usize::MAX;
+    for (key, candidate) in apps.chain(sites) {
+        let name_len = key.chars().count();
+        let limit = 2.min(target_len.max(name_len) / 4);
+        // A single edit can change the length by at most one.
+        if target_len.abs_diff(name_len) > limit {
+            continue;
+        }
+        let target_chars = target_chars.get_or_insert_with(|| target.chars().collect::<Vec<_>>());
+        let score = distance_with_rows(target_chars, key, &mut rows);
+        if score > limit {
+            continue;
+        }
+        // Only check for overlap when the site could affect the result.
+        if matches!(candidate, Candidate::Site { .. }) && index.exact(key).is_some() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
+            if let Some((previous_score, _)) = best.replace((score, candidate)) {
+                runner_up = previous_score;
+            }
+        } else {
+            runner_up = runner_up.min(score);
         }
     }
-    let mut scored: Vec<(usize, Resolved)> = cands
-        .into_iter()
-        .filter_map(|(norm, r)| {
-            let name_len = norm.chars().count();
-            // A single edit can change the length by at most one.
-            if target_len.abs_diff(name_len) > 2 {
-                return None;
-            }
-            let d = distance(target, &norm);
-            let longer = target_len.max(name_len);
-            (d <= 2 && d * 4 <= longer).then_some((d, r))
-        })
-        .collect();
-    scored.sort_by_key(|s| s.0);
-    let best = scored.first()?.0;
-    if scored.get(1).is_some_and(|s| s.0 < best + 2) {
+
+    let (best_score, winner) = best?;
+    if runner_up < best_score + 2 {
         return None;
     }
-    Some(scored.swap_remove(0).1)
+    Some(match winner {
+        Candidate::App(e) => entry_resolved(Verb::Open, e, false),
+        Candidate::Site { name, url } => Resolved::OpenUrl { name: name.into(), url: url.into(), exact: false },
+    })
 }
 
 /// Resolves a parsed command. On a miss, rescans the app index (throttled) and retries once.
@@ -598,6 +622,36 @@ mod tests {
         assert_eq!(open("open xéptumi chat"), None);
         assert_eq!(open("open AXÉP TU MIX"), Some(Resolved::OpenApp { name: name.into(), path: path.clone(), exact: true }));
         assert_eq!(open("open AXE\u{301}PTUMIX"), Some(Resolved::OpenApp { name: name.into(), path, exact: true }));
+    }
+
+    #[test]
+    fn name_cost_preserves_fuzzy_winners_and_refusals() {
+        let resolve_with = |words: &str, paths: &[&str]| {
+            let mut index = AppIndex::from_entries(
+                paths.iter().map(|&path| AppEntry::new(path.into(), None)).collect(),
+            );
+            let parsed = command(&normalize(words), &mut index).unwrap();
+            resolve(&parsed, &mut index)
+        };
+
+        let github = "/Fake/GitHub.app";
+        assert_eq!(
+            resolve_with("open gituhb", &[]),
+            Some(Resolved::OpenUrl { name: "GitHub".into(), url: "https://github.com".into(), exact: false })
+        );
+        assert_eq!(
+            resolve_with("open gituhb", &[github]),
+            Some(Resolved::OpenApp { name: "GitHub".into(), path: github.into(), exact: false })
+        );
+        assert_eq!(resolve_with("open githzz", &[github]), None);
+
+        let zephyros = "/Fake/Zéphyros.app";
+        assert_eq!(
+            resolve_with("open ze\u{301}phryos", &["/Fake/Zéphryxyz.app", zephyros]),
+            Some(Resolved::OpenApp { name: "Zéphyros".into(), path: zephyros.into(), exact: false })
+        );
+        // The runner-up is two edits away and appears before the one-edit winner.
+        assert_eq!(resolve_with("open zéphryos", &["/Fake/Zéphryzz.app", zephyros]), None);
     }
 
     #[test]

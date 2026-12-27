@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: bash verify/name-cost-check.sh
+# defect: crates/robind/src/grammar.rs:209 edit: Charge two edits for an adjacent transposition and lose the GitHub match.
+# exit: 101
+# digest: 128a665787a329e5
+FAIL  name-cost-resolution. a planted defect made the check fail at crates/robind/src/grammar.rs:209: edit: Charge two edits for an adjacent transposition and lose the GitHub match. (exit 101)
+Predator hands name32 2026-12-27T20:13:23Z logs/hands.BRRg5A
+    Finished `test` profile [unoptimized] target(s) in 9.01s
+test grammar::tests::name_cost_preserves_fuzzy_winners_and_refusals ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1772 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m9.061s
+user	0m0.001s
+sys	0m0.004s
+  left: None
+ right: Some(OpenUrl { name: "GitHub", url: "https://github.com", exact: false })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    grammar::tests::name_cost_preserves_fuzzy_winners_and_refusals
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1772 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m9.061s
+user	0m0.001s
+sys	0m0.004s
+Remote hands exited 101

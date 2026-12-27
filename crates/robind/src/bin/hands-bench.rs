@@ -698,7 +698,7 @@ fn main() {
             o.quiet();
             for (i, r) in all.iter().enumerate() {
                 o.emit(o.base("phrase", "C7"), json!({"goal": i + 1, "path": if r.instant { "instant" } else { "model" }, "dispatch_ms": r.ms, "correct": r.correct,
-                    "did": r.kind, "quick": r.quick, "missed": r.missed}));
+                    "did": r.kind, "quick": r.quick, "missed": r.missed, "target": r.target}));
             }
             let t: Vec<f64> = all.iter().filter(|r| r.instant && r.correct).map(|r| r.ms).collect();
             let share = |f: fn(&bench::Heard) -> bool| all.iter().filter(|r| f(r)).count() as f64 / all.len() as f64;

@@ -841,3 +841,9 @@ ts	id	event	commit	hash	note	result
 2026-12-27T03:44:18Z	eval-routes-scroll	mutate	051162f	4cb2a63b72fee3f2	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-scroll.txt	killed 1 of 1
 2026-12-27T03:45:22Z	eval-routes-shipped-goals	mutate	051162f	bda7a8d3aba6a832	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-shipped-goals.txt	killed 1 of 1
 2026-12-27T03:46:29Z	choice-display-overflow-fixture	mutate	051162f	d93ab3eac8f957d0	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/choice-display-overflow-fixture.txt	killed 1 of 1
+2026-12-27T03:51:50Z	provider-check-transport	add	fdeba12	4e172783631292a5	Complete split HTTP streams preserve their events and lines. A provider probe reports first-word timing or the provider's safe error. Provider rows use approved address rules, and the next request can reuse the connection prepared at wake.	unchecked
+2026-12-27T03:51:50Z	provider-check-messages	add	fdeba12	1d43cc2293ccd040	OpenCode reads the messages retained by the approved fake server and returns only the completed reply for the current turn. An older answer cannot satisfy a turn without a reply.	unchecked
+2026-12-27T03:51:51Z	provider-check-transport	run	fdeba12	4e172783631292a5	exit 0, 66.5 s	holds
+2026-12-27T03:52:58Z	provider-check-messages	run	fdeba12	1d43cc2293ccd040	exit 0, 14.3 s	holds
+2026-12-27T03:56:58Z	provider-check-transport	mutate	fdeba12	4e172783631292a5	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/provider-check-transport.txt	killed 1 of 1
+2026-12-27T03:59:03Z	provider-check-messages	mutate	fdeba12	1d43cc2293ccd040	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/provider-check-messages.txt	killed 1 of 1

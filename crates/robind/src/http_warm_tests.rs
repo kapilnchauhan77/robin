@@ -231,8 +231,8 @@ async fn later(d: Duration) {
     tokio::time::resume();
 }
 
-fn local<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    async move { LocalSet::new().run_until(f).await }
+async fn local<F: std::future::Future>(f: F) -> F::Output {
+    LocalSet::new().run_until(f).await
 }
 
 #[tokio::test]

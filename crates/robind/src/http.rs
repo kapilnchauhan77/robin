@@ -587,6 +587,7 @@ enum Chunk {
 
 impl Chunked {
     /// Decodes `input` into `out`. True once the last chunk and its trailer have been read. Bytes after that are ignored.
+    #[expect(clippy::result_unit_err, reason = "The public decoder API reports a single framing failure without provider data")]
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<bool, ()> {
         let mut i = 0;
         while i < input.len() {
@@ -658,6 +659,7 @@ pub struct Sse {
 const LINE_MAX: usize = 4 << 20;
 
 impl Sse {
+    #[expect(clippy::result_unit_err, reason = "The public decoder API reports a single framing failure without provider data")]
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ()> {
         if bytes.is_empty() {
             return Ok(Vec::new());
@@ -727,6 +729,7 @@ pub struct Lines {
 
 impl Lines {
     /// The complete lines, without their break and without empty ones.
+    #[expect(clippy::result_unit_err, reason = "The public decoder API reports a single framing failure without provider data")]
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<String>, ()> {
         self.buf.extend_from_slice(bytes);
         let mut lines = Vec::new();

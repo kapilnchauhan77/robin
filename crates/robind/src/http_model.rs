@@ -605,7 +605,7 @@ impl ProviderHub {
                 }
             })
             .await;
-        r.map(|_| first.map_or(t0.elapsed(), |f| f).as_millis() as u64)
+        r.map(|_| first.unwrap_or(t0.elapsed()).as_millis() as u64)
     }
 
     fn note_failure(&self, route: &Route, what: &'static str) {
@@ -683,6 +683,7 @@ impl HttpBackend {
 }
 
 impl Backend for HttpBackend {
+    #[expect(clippy::misnamed_getters, reason = "Backend::name returns the stable provider ID")]
     fn name(&self) -> &'static str {
         self.row.id
     }

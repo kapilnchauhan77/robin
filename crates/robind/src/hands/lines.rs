@@ -185,6 +185,9 @@ pub(super) struct State {
     claims: u32,
     /// A `done` that waits for the next look to be proved.
     proof: Option<Proof>,
+    /// The last effect of a batch that ran an action the user approved, with no `done` in it. A press only acknowledges
+    /// an input, so a `done` that comes in a later turn is no proof of it: only a look that shows the effect is.
+    owed: Option<Effect>,
     /// The look before had a dialog, a sheet or an alert.
     had_dialog: bool,
     /// The turn was asked again after it broke off before any line, and the next batch is that second ask.
@@ -242,6 +245,7 @@ impl State {
             failed: 0,
             claims: 0,
             proof: None,
+            owed: None,
             had_dialog: false,
             retried: false,
             retried_now: false,
@@ -1687,11 +1691,23 @@ impl Hands {
             }
             return self.start_batch(now, out);
         }
+        if run.done.is_none() && run.ran > 0 && run.ok_card {
+            t.ln.owed = Some(run.effect.clone().unwrap_or(Effect::Other));
+        }
         if let Some(text) = run.done.clone() {
             // A batch that only said `done` is answered from the look the model had.
             if run.ran == 0 {
                 if t.ln.claims > 0 {
                     return self.end(now, "failed", "unproven", Some((ERR_UNSURE, true)), out);
+                }
+                // An approved action of an earlier batch is proved by that look or not at all (2.5): a claim alone,
+                // a changed window or a dialog on top is not proof.
+                if let Some(effect) = t.ln.owed.take() {
+                    let proven = t.screen.as_ref().is_some_and(|sc| !has_dialog(sc) && proves(&effect, sc, t));
+                    if !proven {
+                        doubt_done(t);
+                        return self.look(now, out);
+                    }
                 }
                 return self.finish_done(now, text, out);
             }
@@ -1733,9 +1749,7 @@ impl Hands {
             return self.end(now, "failed", "unproven", Some((ERR_UNSURE, true)), out);
         }
         // 2. Everything else goes to the model once more, with a picture.
-        t.ln.claims += 1;
-        t.ln.picture = true;
-        t.ln.note = Some("you said done, and the screen does not show it yet: look at the picture, and say done again only if the goal is reached".to_string());
+        doubt_done(t);
         // The picture must come with this look: ask once more.
         if sc.image_b64.as_deref().is_none_or(str::is_empty) && self.cfg.images && self.cfg.screenshots != Screenshots::Never {
             t.ln.proof = None;
@@ -1919,6 +1933,13 @@ fn key_or_type(a: &Action) -> Cmd {
 fn fronts(front: &str, opened: &str) -> bool {
     let (f, o) = (normalize(front), normalize(opened));
     !f.is_empty() && !o.is_empty() && (format!(" {f} ").contains(&format!(" {o} ")) || format!(" {o} ").contains(&format!(" {f} ")))
+}
+
+/// A `done` the look does not prove goes to the model once more, with a picture (2.5, step 2).
+fn doubt_done(t: &mut Task) {
+    t.ln.claims += 1;
+    t.ln.picture = true;
+    t.ln.note = Some("you said done, and the screen does not show it yet: look at the picture, and say done again only if the goal is reached".to_string());
 }
 
 fn has_dialog(sc: &Screen) -> bool {
@@ -2347,6 +2368,136 @@ mod tests {
         let o = h.on_screen(1800.0, &screen(&cid, "Notes", notes_els()));
         assert_eq!(card(&o).as_deref(), Some(ERR_UNSURE));
         assert_eq!(audits(&o).into_iter().find(|a| a["kind"] == "task").unwrap()["ended"], "failed");
+    }
+
+    /// "Share" (e8) asks. The user says yes, the click goes out once and the batch ends with no `done`. The look that
+    /// follows shows `els` (and an alert when `alert`). Returns the job of the next turn.
+    fn approved_click_then_look(h: &mut Hands, goal: &str, els: Vec<Element>, alert: bool) -> Job {
+        let job = start(h, goal, 1000.0);
+        let o = write(h, 1100.0, &job, "click e8\n", 100);
+        let (cid, _) = choice(&o).expect("share asks");
+        let o = h.on_choice(1200.0, &cid, true, None);
+        let (id, a) = acts(&o).remove(0);
+        assert_eq!((a["kind"].as_str(), a["el"].as_str()), (Some("press"), Some("e8")));
+        let o = result(h, 1300.0, &id, Some(after("Notes", "All iCloud")));
+        assert!(acts(&o).is_empty());
+        let o = end_stream(h, 1310.0, &job);
+        let (look_id, _) = cap(&o).expect("a look follows the click");
+        let mut sc = screen(&look_id, "Notes", els);
+        sc.alert = alert;
+        h.on_screen(1500.0, &sc);
+        h.take_jobs().pop().expect("the model is asked again")
+    }
+
+    fn failed_submit_screens() -> Vec<(&'static str, Vec<Element>, bool)> {
+        let mut sheet = el("e7", "AXSheet", "Could not send. No connection.", 150.0, 200.0);
+        sheet.layer = Layer::Sheet;
+        let mut error = notes_els();
+        error.push(el("e6", "AXStaticText", "Choose a recipient", 150.0, 220.0));
+        let mut modal = notes_els();
+        modal.push(sheet);
+        vec![("the page did not change", notes_els(), false), ("an error shows on the page", error, false), ("a modal sheet came up", modal, true)]
+    }
+
+    /// The model defers its `done` to the turn after an approved click. The click only acknowledged an input: the claim
+    /// alone proves nothing, so the task never ends with the success card.
+    #[test]
+    fn a_done_deferred_to_the_turn_after_an_approved_click_is_not_taken_for_the_result() {
+        for (what, els, alert) in failed_submit_screens() {
+            let mut h = hands();
+            let job2 = approved_click_then_look(&mut h, "send the report", els.clone(), alert);
+            let mut presses = 1;
+            write(&mut h, 1600.0, &job2, "done \"Sent.\"\n", 100);
+            let o = end_stream(&mut h, 1610.0, &job2);
+            presses += acts(&o).len();
+            assert!(card(&o).is_none() && h.mode() != Mode::Idle, "{what}: the claim goes to the model once more, not to the user: {o:?}");
+            let (look_id, look) = cap(&o).unwrap_or_else(|| panic!("{what}: a fresh look comes first: {o:?}"));
+            assert_eq!(look.picture, Some(Picture::Yes), "{what}: with a picture");
+            let mut sc = screen(&look_id, "Notes", els);
+            sc.alert = alert;
+            let o = h.on_screen(1800.0, &sc);
+            assert!(card(&o).is_none(), "{what}");
+            let job3 = h.take_jobs().pop().unwrap_or_else(|| panic!("{what}: the model is asked once more"));
+            let text = job3.content[1]["text"].as_str().unwrap();
+            assert!(text.contains("note: you said done") && text.contains("did: 1 ok"), "{what}: {text}");
+            assert_eq!(job3.content[0]["type"], "image", "{what}");
+            write(&mut h, 1900.0, &job3, "done \"Sent.\"\n", 100);
+            let o = end_stream(&mut h, 1910.0, &job3);
+            presses += acts(&o).len();
+            assert_eq!(card(&o).as_deref(), Some(ERR_UNSURE), "{what}: {o:?}");
+            assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { error: true, .. })), "{what}: shown as a failure");
+            assert_eq!(h.mode(), Mode::Idle, "{what}");
+            assert_eq!(audits(&o).into_iter().find(|a| a["kind"] == "task").unwrap()["ended"], "failed", "{what}");
+            assert_eq!(presses, 1, "{what}: nothing was clicked again");
+        }
+    }
+
+    /// Recovery: after the doubt the model may try again, and that needs a new OK. Nothing is sent on its own.
+    #[test]
+    fn after_the_doubt_a_second_try_needs_its_own_ok_and_nothing_is_resent_alone() {
+        let (_, els, alert) = failed_submit_screens().remove(1);
+        let mut h = hands();
+        let job2 = approved_click_then_look(&mut h, "send the report", els.clone(), alert);
+        write(&mut h, 1600.0, &job2, "done \"Sent.\"\n", 100);
+        let o = end_stream(&mut h, 1610.0, &job2);
+        let (look_id, _) = cap(&o).expect("a fresh look");
+        h.on_screen(1800.0, &screen(&look_id, "Notes", els));
+        let job3 = h.take_jobs().pop().expect("asked once more");
+        let o = write(&mut h, 1900.0, &job3, "click e8\n", 100);
+        assert!(acts(&o).is_empty(), "no click before the user says yes");
+        let (cid, text) = choice(&o).expect("the second try asks again");
+        assert!(text.contains("Share"), "{text}");
+        let o = h.on_choice(2000.0, &cid, false, None);
+        assert!(acts(&o).is_empty());
+        assert_eq!(h.mode(), Mode::Idle, "a no ends the task");
+    }
+
+    /// The same turn-after claim after a click that asked nothing, or with no earlier action, keeps ending the task.
+    #[test]
+    fn a_deferred_done_after_a_click_that_needed_no_ok_or_with_no_action_still_ends_the_task() {
+        let mut h = hands();
+        let job = start(&mut h, "tidy up", 1000.0);
+        let o = write(&mut h, 1100.0, &job, "click e4\n", 100);
+        let (id, _) = acts(&o).remove(0);
+        result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
+        let o = end_stream(&mut h, 1210.0, &job);
+        let (cid, _) = cap(&o).unwrap();
+        h.on_screen(1400.0, &screen(&cid, "Notes", notes_els()));
+        let job2 = h.take_jobs().pop().unwrap();
+        write(&mut h, 1500.0, &job2, "done \"Tidied.\"\n", 100);
+        let o = end_stream(&mut h, 1510.0, &job2);
+        assert_eq!((card(&o).as_deref(), h.mode()), (Some("Tidied."), Mode::Idle), "{o:?}");
+        let mut h = hands();
+        let job = start(&mut h, "what is this", 2000.0);
+        write(&mut h, 2100.0, &job, "done \"A note.\"\n", 100);
+        let o = end_stream(&mut h, 2110.0, &job);
+        assert_eq!((card(&o).as_deref(), h.mode()), (Some("A note."), Mode::Idle), "{o:?}");
+    }
+
+    /// An approved action whose effect the look the model had shows is evidence: the deferred `done` is accepted.
+    #[test]
+    fn a_deferred_done_after_an_approved_switch_the_look_shows_in_its_new_state_ends_the_task() {
+        let mut share = el("e8", "AXCheckBox", "Share", 400.0, 10.0);
+        share.state = Some("off".into());
+        let mut on = share.clone();
+        on.state = Some("on".into());
+        let mut h = hands();
+        let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "turn sharing on".into(), speech_end: Some(1000.0), trust: Default::default() });
+        let (first, _) = cap(&o).expect("a look");
+        h.on_screen(1050.0, &screen(&first, "Notes", vec![share]));
+        let job = h.take_jobs().pop().expect("the first batch");
+        let o = write(&mut h, 1100.0, &job, "click e8\n", 100);
+        let (cid, _) = choice(&o).expect("share asks, whatever the control");
+        let o = h.on_choice(1200.0, &cid, true, None);
+        let (id, _) = acts(&o).remove(0);
+        result(&mut h, 1300.0, &id, Some(after("Notes", "All iCloud")));
+        let o = end_stream(&mut h, 1310.0, &job);
+        let (look_id, _) = cap(&o).unwrap();
+        h.on_screen(1500.0, &screen(&look_id, "Notes", vec![on]));
+        let job2 = h.take_jobs().pop().unwrap();
+        write(&mut h, 1600.0, &job2, "done \"Sharing is on.\"\n", 100);
+        let o = end_stream(&mut h, 1610.0, &job2);
+        assert_eq!((card(&o).as_deref(), h.mode()), (Some("Sharing is on."), Mode::Idle), "{o:?}");
     }
 
     #[test]

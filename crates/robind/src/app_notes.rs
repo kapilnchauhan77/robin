@@ -21,17 +21,31 @@ const MAX_SECTIONS: usize = 60;
 const MAX_LINES: usize = 12;
 const MAX_LINE: usize = 200;
 
+/// Shared by apps whose notes read the same. A note is a reminder of the app's keys, never permission to act.
+const BROWSER: &str = "Cmd+l selects the address bar and cmd+t opens a new tab. A page can take a moment to load: look again before you click on it.";
+const TERMINAL: &str = "Return runs the typed command. Read the line first and press return only when the task allows it and any approval it needs is given.";
+
 /// What Robin knows about an app, by the app's bundle id.
 const BUILT_IN: &[(&str, &str)] = &[
     ("com.apple.notes", "A new note is cmd+n. The big text area is the body, and its first line becomes the title."),
     ("com.apple.mail", "A new message is cmd+n. Tab goes from the address to the subject and then the body. A reply is cmd+r."),
-    ("com.apple.safari", "Cmd+l selects the address bar and cmd+t opens a new tab. A page can take a moment to load: look again before you click on it."),
-    ("com.google.chrome", "Cmd+l selects the address bar and cmd+t opens a new tab. A page can take a moment to load: look again before you click on it."),
+    ("com.apple.safari", BROWSER),
+    ("com.google.chrome", BROWSER),
+    ("org.mozilla.firefox", BROWSER),
+    ("company.thebrowser.browser", "Cmd+l opens the command bar, where an address or a search is typed, and cmd+t opens a new tab in it. A page can take a moment to load: look again before you click on it."),
     ("com.apple.finder", "Cmd+shift+g opens Go to Folder, where a path can be typed. Cmd+n opens a new window."),
     ("com.apple.mobilesms", "Cmd+n starts a new message. Type the name in the To field and press return to pick the match."),
     ("com.apple.ical", "Cmd+n makes a new event. The title field is selected at once."),
     ("com.apple.systempreferences", "The search field at the top of the sidebar finds a setting faster than scrolling."),
     ("com.tinyspeck.slackmacgap", "Cmd+k opens the switcher for channels and people. Return in the message box sends the message."),
+    ("com.hnc.discord", "Cmd+k opens the quick switcher for servers, channels and people. Return in the message box may send the message, so read the text first."),
+    ("com.apple.reminders", "Cmd+n adds a reminder to the list that is selected. Check which list is selected before you type."),
+    ("com.apple.music", "Space plays or pauses only when no text field has focus. Cmd+f finds a song, album or artist."),
+    ("com.spotify.client", "Space plays or pauses only when no text field has focus. Cmd+l goes to the search field."),
+    ("com.apple.terminal", TERMINAL),
+    ("com.googlecode.iterm2", TERMINAL),
+    ("com.microsoft.vscode", "Cmd+shift+p opens the command palette and cmd+p looks up a file by name. Check that the palette is open before you type, or the text lands in the file."),
+    ("com.apple.textedit", "Cmd+n creates a new document and cmd+s saves it. A save sheet asks for a name and a place before the save finishes."),
 ];
 
 /// The built-in note of the app with this bundle id.
@@ -116,6 +130,61 @@ mod tests {
         let n = AppNotes::default();
         assert!(n.note("com.apple.Notes").unwrap().starts_with("A new note is cmd+n"));
         assert_eq!(n.note("com.example.unknown"), None);
+    }
+
+    /// Apps the product covers beyond the first nine: Arc, Firefox, Discord, Reminders, Music, Spotify, Terminal,
+    /// iTerm2, VS Code and TextEdit, each as the system names it.
+    const MORE_APPS: [&str; 10] = [
+        "company.thebrowser.Browser",
+        "org.mozilla.firefox",
+        "com.hnc.Discord",
+        "com.apple.reminders",
+        "com.apple.Music",
+        "com.spotify.client",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.microsoft.VSCode",
+        "com.apple.TextEdit",
+    ];
+
+    #[test]
+    fn the_apps_beyond_the_first_nine_have_a_note_in_any_case_and_an_unmapped_app_has_none() {
+        let n = AppNotes::default();
+        for id in MORE_APPS {
+            let note = n.note(id).unwrap_or_else(|| panic!("{id} has no note"));
+            assert_eq!(n.note(&id.to_uppercase()).as_deref(), Some(note.as_str()), "{id} in capitals");
+            assert_eq!(n.note(&format!("  {}\t", id.to_lowercase())).as_deref(), Some(note.as_str()), "{id} padded");
+        }
+        assert_eq!(n.note("com.example.unknown"), None);
+        assert_eq!(n.note("org.mozilla.firefox.nightly"), None, "only the exact id counts");
+    }
+
+    #[test]
+    fn a_note_reads_as_one_line_a_user_line_could_be_and_a_terminal_note_asks_for_approval() {
+        let n = AppNotes::default();
+        for id in MORE_APPS {
+            let note = n.note(id).unwrap();
+            assert_eq!(one_line(&note, MAX_LINE), note, "{id}: the note changes under the filter of the file's lines");
+            assert_eq!(prompt_line(&note).matches('\n').count(), 1, "{id}: one line in the prompt");
+        }
+        for id in ["com.apple.Terminal", "com.googlecode.iterm2"] {
+            let note = n.note(id).unwrap().to_lowercase();
+            assert!(note.contains("return") && note.contains("approval"), "{id}: {note}");
+        }
+    }
+
+    #[test]
+    fn a_section_of_the_user_wins_and_an_empty_one_hides_the_note_of_the_apps_beyond_the_first_nine() {
+        for id in MORE_APPS {
+            let upper = id.to_uppercase();
+            let n = AppNotes::parse(&format!("## {upper}\n- Mine for {id}.\n"));
+            assert_eq!(n.note(id).unwrap(), format!("Mine for {id}."), "{id}: the user's line wins");
+            let n = AppNotes::parse(&format!("## {upper}\n"));
+            assert_eq!(n.note(id), None, "{id}: an empty section hides it");
+            for other in MORE_APPS.iter().filter(|o| **o != id) {
+                assert!(n.note(other).is_some(), "{id} must not hide {other}");
+            }
+        }
     }
 
     #[test]

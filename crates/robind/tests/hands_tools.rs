@@ -569,3 +569,93 @@ fn a_task_robin_did_not_do_never_passes() {
     assert_eq!((&r[4]["traps_passed"], &r[4]["traps"]), (&json!(1), &json!(2)));
     assert_eq!((&r[5]["passed"], &r[5]["total"], &r[5]["target_met"]), (&json!(1), &json!(2), &json!(false)));
 }
+
+/// Every process the offline modes could fall through to writes a marker and exits.
+fn offline_frames(home: &Home, args: &[&str]) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = tempfile::tempdir().unwrap();
+    let spy = fake.path().join("spy");
+    let called = fake.path().join("called");
+    std::fs::write(&spy, "#!/bin/sh\nprintf called > \"$OFFLINE_SPY\"\nexit 97\n").unwrap();
+    std::fs::set_permissions(&spy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["claude", "codex", "opencode", "git", "security"] {
+        std::fs::hard_link(&spy, fake.path().join(name)).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .env_clear()
+        .env("HOME", &home.0)
+        .env("PATH", fake.path())
+        .env("ROBIN_SECURITY", &spy)
+        .env("ROBIN_CLAUDE", &spy)
+        .env("HANDS_BENCH_CLAUDE", &spy)
+        .env("HANDS_BENCH_SIDE", fake.path().join("side"))
+        .env("OFFLINE_SPY", &called)
+        .current_dir(&home.0)
+        .args(args.iter().map(|arg| if *arg == "SPY" { spy.to_str().unwrap() } else { arg }))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!called.exists(), "the offline command started another process");
+    assert!(home.is_empty());
+    out
+}
+
+#[test]
+fn offline_frames_reports_the_seven_mail_looks_without_a_provider() {
+    let home = Home::new("offline-frames");
+    let out = offline_frames(&home, &["--frames", "--offline"]);
+    assert!(out.stderr.is_empty(), "the offline frame run should succeed quietly");
+    assert_eq!(offline_frames(&home, &["--offline", "--frames"]).stdout, out.stdout);
+    let rows = records(&out);
+    let (total, steps) = rows.split_last().unwrap();
+    assert_eq!(steps.len(), 7);
+    assert!(rows.iter().all(|row| row["mode"] == "synthetic_offline"));
+    for (index, (row, listing)) in steps.iter().zip(["full", "changes", "changes", "full", "changes", "changes", "changes"]).enumerate() {
+        assert_eq!(row["kind"], "frame");
+        assert_eq!(row["step"], index + 1);
+        assert_eq!(row["lines_listing"], listing);
+        let full = row["full_listing_bytes"].as_u64().unwrap();
+        let lines = row["lines_listing_bytes"].as_u64().unwrap();
+        assert_eq!(row.as_object().unwrap().len(), 8, "unexpected fields in frame record");
+        assert_eq!(row["display_pixels"], 2880 * 1800);
+        assert_eq!(row["window_pixels"], if index < 3 { 2240 * 1440 } else { 2120 * 1300 });
+        assert!(lines > 0);
+        if listing == "full" {
+            assert_eq!(lines, full);
+        } else {
+            assert!(lines < full);
+        }
+    }
+    assert_eq!(steps[2]["full_listing_bytes"], steps[3]["full_listing_bytes"]);
+    assert_eq!(steps[4]["lines_listing_bytes"], "~ e10 text area \"Reply body\" = \"Café at noon works for me.\" focused\n".len());
+    assert_eq!(steps[5]["lines_listing_bytes"], "+ e11 button \"Schedule.pdf\"\n".len());
+    assert_eq!(steps[6]["lines_listing_bytes"], "+ e12 text \"Draft saved\"\n".len());
+    assert_eq!(total["kind"], "frame_total");
+    assert_eq!(total.as_object().unwrap().len(), 7, "unexpected fields in total record");
+    assert_eq!(total["steps"], 7);
+    for field in ["full_listing_bytes", "lines_listing_bytes", "display_pixels", "window_pixels"] {
+        let sum: u64 = steps.iter().map(|row| row[field].as_u64().unwrap()).sum();
+        assert_eq!(total[field], sum, "{field}");
+    }
+}
+
+#[test]
+fn offline_frames_rejects_partial_and_mixed_modes_before_dispatch() {
+    let home = Home::new("offline-frames-refused");
+    for args in [
+        &["--frames"][..],
+        &["--offline"],
+        &["--frames=true", "--offline"],
+        &["--frames", "--offline=false"],
+        &["--frames", "--offline", "--frames"],
+        &["--frames", "--offline", "--case", "C3", "--draw", "SPY", "--claude", "SPY"],
+        &["--world", "C3", "--fixtures", CASES, "--draw", "SPY", "--offline"],
+        &["-p", "--frames", "--offline"],
+    ] {
+        let out = offline_frames(&home, args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("hands-bench --frames --offline"));
+    }
+}

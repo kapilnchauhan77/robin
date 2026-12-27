@@ -723,3 +723,13 @@ ts	id	event	commit	hash	note	result
 2026-12-27T01:37:35Z	provider-wake-connection	mutate	76f9e39	71b1dc76ac16c5ec	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/provider-wake-connection.txt	killed 1 of 1
 2026-12-27T01:37:36Z	json-gestures	run	cb85485	7bf38b1abeddef55	exit 0, 58.2 s	holds
 2026-12-27T01:40:48Z	json-gestures	mutate	cb85485	7bf38b1abeddef55	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-gestures.txt	killed 1 of 1
+2026-12-27T01:43:21Z	json-gestures	run	c45b1a6	339e39085074d407	exit 0, 23.1 s	holds
+2026-12-27T01:43:44Z	json-done-after-send	run	c45b1a6	ee0a6fc740396376	exit 0, 0.4 s	holds
+2026-12-27T01:43:45Z	lines-deferred-done	run	c45b1a6	56b2b8648979307a	exit 0, 0.2 s	holds
+2026-12-27T01:43:46Z	stuck-no-progress	run	c45b1a6	f591d33f9a4bffe5	exit 0, 0.2 s	holds
+2026-12-27T01:43:47Z	app-notes-prompt	run	c45b1a6	6fe96358563c89dd	exit 0, 0.1 s	holds
+2026-12-27T01:44:14Z	json-gestures	sync	c45b1a6	339e39085074d407	Read the combined planner code at c45b1a6. The merge retains both test modules, the no-progress look and the outstanding effect check in sequence. Both planners carry the delivery flag through a planned action and a recorded step. The affected checks passed.	holds
+2026-12-27T01:44:14Z	json-done-after-send	sync	c45b1a6	ee0a6fc740396376	Read the combined planner code at c45b1a6. The merge retains both test modules, the no-progress look and the outstanding effect check in sequence. Both planners carry the delivery flag through a planned action and a recorded step. The affected checks passed.	holds
+2026-12-27T01:44:15Z	lines-deferred-done	sync	c45b1a6	56b2b8648979307a	Read the combined planner code at c45b1a6. The merge retains both test modules, the no-progress look and the outstanding effect check in sequence. Both planners carry the delivery flag through a planned action and a recorded step. The affected checks passed.	holds
+2026-12-27T01:44:15Z	stuck-no-progress	sync	c45b1a6	f591d33f9a4bffe5	Read the combined planner code at c45b1a6. The merge retains both test modules, the no-progress look and the outstanding effect check in sequence. Both planners carry the delivery flag through a planned action and a recorded step. The affected checks passed.	holds
+2026-12-27T01:44:16Z	app-notes-prompt	sync	c45b1a6	6fe96358563c89dd	Read the combined planner code at c45b1a6. The merge retains both test modules, the no-progress look and the outstanding effect check in sequence. Both planners carry the delivery flag through a planned action and a recorded step. The affected checks passed.	holds

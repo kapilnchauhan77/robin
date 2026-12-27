@@ -358,17 +358,27 @@ private final class World {
     private func brain() async {
         check(await ask().text.hasPrefix("codex"), "Codex is picked and answers")
         model.pick(.claude)
-        check(await until(30) { model.switching == nil && model.state?.settings.brain.value == "claude" }, "Claude picked: robind starts again with it")
+        check(await until(30) { model.switching == nil && model.state?.settings.brain.value == "claude" }, "Claude picked")
         check(model.state?.answering == .claude && model.headline.code == 14, "the window names Claude")
         check(await ask().text.hasPrefix("claude"), "Claude answers")
-        // Something runs: the window asks before it ends it.
         say("Robin, start a diagram")
         check(await until { model.state?.busy?.contains("drawing") == true }, "robind says that a drawing is on")
+        let connection = connections
         model.pick(.codex)
-        check(model.sheet?.question != nil && model.state?.settings.brain.value == "claude", "the window asks first")
-        if let s = model.sheet { model.confirm(s) }
-        check(await until(30) { model.switching == nil && model.state?.answering == .codex }, "after the OK Codex is back")
-        check(await ask().text.hasPrefix("codex"), "and answers")
+        check(model.sheet == nil, "a live switch asks for no confirmation")
+        check(await until(30) {
+            model.switching == nil && model.notes[.brain] == .saved && model.state?.answering == .codex
+        } && json()["brain"] as? String == "codex", "Codex is saved and selected for the next answer")
+        check(connected && connections == connection && !model.waitsForRestart, "the helper stays connected without a restart")
+        check(model.state?.busy?.contains("drawing") == true, "the drawing stays active after the switch")
+
+        say("Robin, stop drawing")
+        let idle = await until {
+            model.state?.busy?.contains("drawing") == false && model.state?.work.busy == false
+        }
+        check(idle, "the stop command returns Robin to idle")
+        guard idle else { return }
+        check(await ask().text.hasPrefix("codex"), "the next question is answered by Codex")
     }
 
     // MARK: C3

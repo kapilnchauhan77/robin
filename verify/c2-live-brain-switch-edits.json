@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Tests/JointTests.swift",
+    "find": "        say(\"Robin, stop drawing\")\n",
+    "replace": "        say(\"Robin, keep drawing\")\n",
+    "why": "Send a drawing request instead of stopping the drawing before the next question."
+  }
+]

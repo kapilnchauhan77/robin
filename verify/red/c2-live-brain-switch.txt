@@ -1,0 +1,100 @@
+# made by 100x verify mutate
+# command: bash -o pipefail -c 'slot rtk proxy bash scripts/test-joint.sh "$CARGO_TARGET_DIR/debug" C2 2>&1 | tee "${ROBIN_C2_LOG:-/dev/null}"'
+# defect: native/macos/Robin/Tests/JointTests.swift:375 edit: Send a drawing request instead of stopping the drawing before the next question.
+# exit: 1
+# digest: 31b70c0aa5e10f19
+FAIL  c2-live-brain-switch. a planted defect made the check fail at native/macos/Robin/Tests/JointTests.swift:375: edit: Send a drawing request instead of stopping the drawing before the next question. (exit 1)
+ok     the window has the state, both AIs and me.md
+  ok     the headline: Robin is listening
+C2
+  ok     voice: robind has the one that was picked
+  ok     a key that is not Robin's stays
+  ok     speak answers on: an answer is said
+  ok     speak answers off: saved
+  ok     the answer comes as text only
+  ok     on again: said again
+  ok     ambient help off: no look at the window, no talk to an AI
+  ok     ambient help on: saved
+  ok     it looks at the window
+  ok     and the talk goes to an AI
+  ok     off again: saved
+  ok     nothing is looked at or asked any more
+  ok     summaries off: Robin says that it can't tell
+  ok     summaries on: saved
+  ok     five banners go to an AI
+  ok     and none that came while they were off
+  ok     off again: saved
+  ok     the ones it had are gone
+  ok     remember people on: a name on screen is kept
+  ok     off: saved
+  ok     a new name is not kept, the old one stays
+  ok     Show lists it while off
+  ok     Clear empties the file while off
+  ok     on again: a name is kept
+  ok     before the rule: Send in Mail waits for the OK
+  ok     never send in Mail: saved
+  ok     Send in Mail is refused
+  ok     Send in Messages goes on as before
+  ok     before the rule: Bold in Notes is pressed
+  ok     robind names the words that count
+  ok     ask first about other words: saved
+  ok     Bold waits for the OK now
+  ok     the rule for Mail goes
+  ok     Send in Mail waits for the OK again
+  ok     what the user wrote in rules.md is as it was
+  ok     before: a question gets a look at the app
+  ok     ignored under the name of its file: saved
+  ok     it is not looked at, while it is in front already
+  ok     another app is
+  ok     off the list: looked at again
+  ok     the same with the window closed and the line written in an editor
+  ok     the window takes that line out
+  ok     quiet hours around now: saved
+  ok     the headline says so
+  ok     the card of a rule of the user's stays away
+  ok     a question is answered all the same
+  ok     off: saved
+  ok     the card comes now
+  ok     the window shows me.md
+  ok     typed text: saved
+  ok     the next question has it
+  ok     alerts of Claude Code: off
+  ok     on: its file has the hook and keeps the rest
+  ok     off: the hook is out
+  ok     Codex is picked and answers
+  ok     Claude picked
+  ok     the window names Claude
+  ok     Claude answers
+  ok     robind says that a drawing is on
+  ok     a live switch asks for no confirmation
+  ok     Codex is saved and selected for the next answer
+  ok     the helper stays connected without a restart
+  ok     the drawing stays active after the switch
+  FAILED the stop command returns Robin to idle
+C7
+  ok     the log of the app and robind and the audit file are written
+  ok     the log has no "zebrafinch"
+  ok     the log has no "dana"
+  ok     the log has no "mira"
+  ok     the log has no "jonas"
+  ok     the log has no "iterm"
+  ok     the log has no "zoom"
+  ok     the log has no "acme"
+  ok     the log has no "editor1"
+  ok     the log has no "window1"
+  ok     the log has no "window app"
+  ok     the log has no "com.example.voice"
+  ok     the log has no "…/robin/"
+  ok     the audit file has no "zebrafinch"
+  ok     the audit file has no "dana"
+  ok     the audit file has no "mira"
+  ok     the audit file has no "jonas"
+  ok     the audit file has no "iterm"
+  ok     the audit file has no "zoom"
+  ok     the audit file has no "acme"
+  ok     the audit file has no "editor1"
+  ok     the audit file has no "window1"
+  ok     the audit file has no "window app"
+  ok     the audit file has no "com.example.voice"
+  ok     the audit file has no "…/robin/"
+90 passed, 1 failed

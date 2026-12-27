@@ -754,3 +754,5 @@ ts	id	event	commit	hash	note	result
 2026-12-27T01:57:12Z	panel-snapshot-picture	mutate	dbcaa1c	bc3178142fd58b03	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/panel-snapshot-picture.txt	killed 1 of 1
 2026-12-27T01:57:40Z	panel-snapshot-folder	sync	dbcaa1c	bc3178142fd58b03	The grouped image writer uses the same withoutOverwriting option and partial cleanup. A second-file collision leaves only the other file. A refusal from the actual test executable exits 2. Both formerly missed faults were caught.	holds
 2026-12-27T01:57:41Z	panel-snapshot-picture	sync	dbcaa1c	bc3178142fd58b03	The picture validator is unchanged. The fixture now tests a single pixel above the upper edge and catches the relaxed margin. The actual bar and missing words cases passed.	holds
+2026-12-27T02:00:47Z	panel-snapshot-args	run	2f07ee1	e3f9d1c6a6ae148f	exit 0, 0.6 s	holds
+2026-12-27T02:02:55Z	panel-snapshot-args	sync	2f07ee1	e3f9d1c6a6ae148f	The merged dispatcher retains --choice, --panelshots and --panel-snapshot. The refusal script passed, the real offline flag wrote 26 PNGs, and the isolated choice checks passed on the same executable.	holds

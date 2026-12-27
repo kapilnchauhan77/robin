@@ -4,6 +4,9 @@ import Carbon.HIToolbox
 // Unit tests for the parts of the app that only compute (scripts/test-swift.sh). Nothing here posts an event, reads
 // another app or opens the microphone.
 
+/// Marks the windows that the app ordered front and not out again (`choiceCardShowsTheWholeDestination`).
+private nonisolated(unsafe) var shownKey: UInt8 = 0
+
 @main
 @MainActor
 struct Tests {
@@ -33,6 +36,7 @@ struct Tests {
                 barPlaceTests()
             case "dot": dotTests()
             case "settle": settleTests()
+            case "choice": choiceCardShowsTheWholeDestination()
             default: print("Unknown test group."); exit(2)
             }
             print(failed == 0 ? "ok" : "\(failed) failed")
@@ -69,6 +73,7 @@ struct Tests {
         jobOfAnAnswer()
         growingCardStaysInPlace()
         aTasksOwnEscLeavesTheAnswer()
+        choiceCardShowsTheWholeDestination()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -184,6 +189,168 @@ struct Tests {
         card.avoid = []
         card.show("Short.", ttlMs: 8000, error: false)
         check(card.panel.frame == short, "another card has its own size and place")
+    }
+
+    /// A14/B12. An approval card for a long destination shows all of it, or takes the approval away. Panels stay off the
+    /// screen, the socket and the home are the test's own, and no real key or click is posted.
+    static func choiceCardShowsTheWholeDestination() {
+        // No window comes on the screen: ordering one front or out only marks it, so the test can tell what the user would see.
+        let front: @convention(block) (AnyObject) -> Void = { objc_setAssociatedObject($0, &shownKey, true, .OBJC_ASSOCIATION_RETAIN) }
+        let out: @convention(block) (AnyObject, AnyObject?) -> Void = { w, _ in objc_setAssociatedObject(w, &shownKey, nil, .OBJC_ASSOCIATION_RETAIN) }
+        let global: @convention(block) (AnyObject, UInt64, AnyObject) -> Any? = { _, _, _ in NSEvent.addLocalMonitorForEvents(matching: .tabletPoint) { $0 } }
+        let frontAt = class_getInstanceMethod(NSWindow.self, #selector(NSWindow.orderFrontRegardless))!
+        let outAt = class_getInstanceMethod(NSWindow.self, #selector(NSWindow.orderOut(_:)))!
+        let globalAt = class_getClassMethod(NSEvent.self, #selector(NSEvent.addGlobalMonitorForEvents(matching:handler:)))!
+        let was3 = (method_setImplementation(frontAt, imp_implementationWithBlock(front)), method_setImplementation(outAt, imp_implementationWithBlock(out)),
+                    method_setImplementation(globalAt, imp_implementationWithBlock(global)))
+        defer {
+            method_setImplementation(frontAt, was3.0)
+            method_setImplementation(outAt, was3.1)
+            method_setImplementation(globalAt, was3.2)
+        }
+        func onScreen(_ w: NSWindow?) -> Bool { w.map { objc_getAssociatedObject($0, &shownKey) != nil } ?? false }
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cc-\(getpid())")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let was = ProcessInfo.processInfo.environment["ROBIN_SOCKET"]
+        setenv("ROBIN_SOCKET", dir.appendingPathComponent("c.sock").path, 1)
+        let socket = FakeSocket(socketPath()), daemon = Daemon()
+        var connected = false
+        daemon.onConnect = { connected = true }
+        daemon.start(spawn: false)
+        defer { if let was { setenv("ROBIN_SOCKET", was, 1) } else { unsetenv("ROBIN_SOCKET") } }
+        func pump(_ s: Double) {
+            let end = Date().addingTimeInterval(s)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        }
+        func wait(_ ok: () -> Bool) -> Bool {
+            let end = Date().addingTimeInterval(20)
+            while !ok() { if Date() > end { return false }; RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return true
+        }
+        guard wait({ connected }) else { return check(false, "the app connects") }
+        func answers(_ work: () -> Void) -> [[String: Any]] {
+            _ = socket.take("choice")
+            work()
+            daemon.send(["type": "marker"])   // the socket keeps the order: once the marker is there, so is what came before it
+            check(wait { !socket.take("marker").isEmpty }, "the test socket answers")
+            return socket.take("choice")
+        }
+        func views<T: NSView>(_ of: T.Type, _ v: NSView?) -> [T] {
+            guard let v else { return [] }
+            return ((v as? T).map { [$0] } ?? []) + v.subviews.flatMap { views(of, $0) }
+        }
+        func label(_ text: String) -> DragLabel? { NSApplication.shared.windows.lazy.compactMap { views(DragLabel.self, $0.contentView).first { $0.stringValue == text } }.first }
+        /// The button with this title, when it is on the screen.
+        func button(_ title: String) -> ChoiceButton? { NSApplication.shared.windows.lazy.compactMap { ($0.contentView as? ChoiceButton).flatMap { $0.title == title && onScreen($0.window) ? $0 : nil } }.first }
+        // The cards go to one screen, and its usable area is what they must stay inside (screens may overlap in the layout).
+        guard let target = NSScreen.main else { return check(false, "a screen") }
+        let usable = target.visibleFrame
+        let own = makePanel(NSRect(x: 0, y: 0, width: 100, height: 100), level: .normal, keyboard: true)
+        func returnKey() -> [[String: Any]] {
+            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: own.windowNumber, context: nil,
+                                     characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 36)!
+            return answers { NSApplication.shared.postEvent(e, atStart: true); _ = NSApp.nextEvent(matching: .keyDown, until: Date().addingTimeInterval(1), inMode: .default, dequeue: true).map(NSApp.sendEvent) }
+        }
+        /// Lines that the label shows, and lines that its whole text takes at the card's width.
+        func lines(_ l: DragLabel) -> (shown: Int, needed: Int, one: CGFloat) {
+            let probe = NSTextField(wrappingLabelWithString: l.stringValue)
+            probe.font = l.font
+            probe.maximumNumberOfLines = 0
+            let ruler = NSTextField(labelWithString: "Ag")
+            ruler.font = l.font
+            let lineH = ceil(ruler.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 1000)).height)
+            let whole = probe.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: l.frame.width - 1, height: 100_000)).height
+            let fits = Int(l.frame.height / lineH + 0.01)
+            return (l.maximumNumberOfLines == 0 ? fits : min(fits, l.maximumNumberOfLines), Int(ceil(whole / lineH - 0.01)), lineH)
+        }
+
+        // A short choice card keeps its size: one line, 22 around it and the row of buttons.
+        let card = ChoiceCard(daemon: daemon)
+        card.screen = { target }
+        card.show(id: "d0", text: "Open Notes? Click “Open” or say “yes”.", yes: "OpenS", no: "NoS", ttlMs: 60_000)
+        let shortText = "Open Notes? Click “Open” or say “yes”."
+        guard let sl = label(shortText) else { return check(false, "the short card shows its text") }
+        let short = card.frame?.height ?? 0
+        check(short == lines(sl).one + 22 + 42, "a short card is one line, its margin and the buttons")
+        card.dismiss(id: "d0")
+
+        // A 1024-byte path of many segments, and one with a last component that has no break in it.
+        let tail = "/final-report-v2.xlsx"
+        var dirs = "", i = 0
+        while dirs.utf8.count + 24 + tail.utf8.count <= 1024 { dirs += "/segment-number-\(i)"; i += 1 }
+        let segments = dirs + "/" + String(repeating: "q", count: 1024 - tail.utf8.count - dirs.utf8.count - 1) + tail
+        let unbroken = "/" + String(repeating: "Wm", count: (1024 - 1 - 4) / 2) + "W.pdf"
+        check(segments.utf8.count == 1024 && unbroken.utf8.count == 1024, "the destinations are 1024 bytes")
+        for (n, path) in [("A", segments), ("B", unbroken)] {
+            let text = "Open \(path)? Click “Open” or say “yes”."
+            card.show(id: "d\(n)", text: text, yes: "Open\(n)", no: "No\(n)", ttlMs: 60_000)
+            guard let l = label(text) else { check(false, "\(n): the card shows the text, unmodified"); continue }
+            let k = lines(l)
+            check(k.needed > 10 && k.shown >= k.needed, "\(n): all \(k.needed) lines show, not \(k.shown)")
+            let f = card.frame ?? .zero
+            check(f.width > 0 && usable.contains(f), "\(n): the whole card is on the screen")
+            check(button("Open\(n)") != nil, "\(n): the Open button is there")
+            pump(0.6)
+            let sent = answers { _ = button("Open\(n)")?.accessibilityPerformPress() }
+            check(sent.map { $0["ok"] as? Bool } == [true] && sent.first?["id"] as? String == "d\(n)", "\(n): Open approves the card the user read")
+        }
+
+        // Removing just the buttons would leave a spoken yes active in the daemon. Send a single no, even for
+        // short lines separated by newlines, and leave nothing for a later Return, click or timeout to answer.
+        let stem = String(repeating: "word ", count: Int(usable.height) * 3)
+        for (i, body) in [stem, String(repeating: "folder/\n", count: Int(usable.height))].enumerated() {
+            let id = "dC\(i)"
+            let cancelled = answers {
+                card.show(id: id, text: "Open /\(body)file.txt? Click “Open” or say “yes”.", yes: "OpenC", no: "NoC", ttlMs: 60_000, options: ["OptC"])
+            }
+            check(cancelled.map { $0["ok"] as? Bool } == [false] && cancelled.first?["id"] as? String == id, "C: the daemon gets one no when the full text cannot fit")
+            check(card.isGone(id) && !card.takesKeys && card.frame == nil, "C: no approval is pending")
+            check(button("OpenC") == nil && button("OptC") == nil && button("NoC") == nil, "C: all controls have gone")
+            check(returnKey().isEmpty, "C: Return sends no second reply")
+        }
+
+        // Shrink the room left by the bar. A bounded path can still fit if the card widens.
+        let narrow = "Open \(unbroken)?"
+        let pillTop = target.safeAreaInsets.top > 0 ? target.frame.maxY - target.safeAreaInsets.top - 6 : usable.maxY - 6
+        let left = pillTop - usable.minY - 8 - 28 - 22 - 42
+        let available = 24 * lines(sl).one
+        if usable.width > 840 && left > available {
+            card.markHeight = { left - available }
+            card.show(id: "dWide", text: narrow, yes: "View", no: "Cancel", ttlMs: 60_000)
+            guard let long = label(narrow), let f = card.frame else { return check(false, "a wide card can show the complete destination") }
+            check(f.width > 520 && usable.contains(f) && button("View") != nil, "the card uses spare width and keeps the buttons on screen")
+            let measurement = lines(long)
+            check(measurement.shown >= measurement.needed, "the final component fits at the wider measurement")
+            // If the bar grows after the choice was shown, even a click that was already queued must not approve it.
+            let previous = button("View")
+            pump(0.6)
+            card.markHeight = { left - 2 * measurement.one }
+            let after = answers {
+                card.relayout()
+                _ = previous?.accessibilityPerformPress()
+            }
+            check(card.isGone("dWide") && after.map { $0["ok"] as? Bool } == [false], "a resize withdraws a choice and a late click cannot approve it")
+            card.markHeight = nil
+        }
+
+        // A short card replaces a long one: the old one answers no, and the new one has its own size and buttons.
+        card.show(id: "dD", text: "Open \(segments)? Click “Open” or say “yes”.", yes: "OpenD", no: "NoD", ttlMs: 60_000)
+        let replaced = answers { card.show(id: "dE", text: shortText, yes: "OpenE", no: "NoE", ttlMs: 60_000) }
+        check(replaced.map { $0["ok"] as? Bool } == [false] && replaced.first?["why"] as? String == "replaced", "D: the long card is answered no")
+        check(card.isUp("dE") && card.frame?.height == short, "D: the short card is as high as a short card")
+        pump(0.6)
+        check(answers { _ = button("OpenE")?.accessibilityPerformPress() }.map { $0["ok"] as? Bool } == [true], "D: and Open approves it")
+
+        // Taking a long card down answers nothing.
+        card.show(id: "dF", text: "Open \(unbroken)? Click “Open” or say “yes”.", yes: "OpenF", no: "NoF", ttlMs: 60_000)
+        check(answers { card.dismiss(id: "dF") }.isEmpty && card.isGone("dF") && card.frame == nil, "F: dismissed")
+
+        // The answer card is unchanged: ten lines at most, whatever the choice card does.
+        let answer = Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true))
+        answer.show("One line.", ttlMs: 8000, error: false)
+        let oneLine = answer.panel.frame.height - 22
+        answer.show(String(repeating: "A read answer runs on and on. ", count: 80), ttlMs: 8000, error: false)
+        check(answer.panel.frame.height == oneLine * CGFloat(Card.maxLines) + 22, "an answer card stops at ten lines")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

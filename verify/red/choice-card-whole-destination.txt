@@ -1,0 +1,55 @@
+# made by 100x verify mutate
+# command: ./verify/choice-card.sh
+# defect: native/macos/Robin/Sources/Overlay.swift:329 edit: Cut the end of a destination after ten lines.
+# exit: 1
+# digest: 73135c28c8b0815a
+FAIL  choice-card-whole-destination. a planted defect made the check fail at native/macos/Robin/Sources/Overlay.swift:329: edit: Cut the end of a destination after ten lines. (exit 1)
+2026-12-27 05:49:11.554 [robin] connected
+2026-12-27 05:49:11.687 [robin] card shown chars=38 at 709,949 293x81 ttl=61000ms
+2026-12-27 05:49:11.687 [robin] choice card d0 shown chars=38 ttl=60000ms
+2026-12-27 05:49:11.688 [robin] card hidden
+2026-12-27 05:49:11.692 [robin] card shown chars=1057 at 597,796 516x234 ttl=61000ms
+2026-12-27 05:49:11.692 [robin] choice card dA shown chars=1057 ttl=60000ms
+2026-12-27 05:49:12.300 [robin] card hidden
+2026-12-27 05:49:12.300 [robin] choice dA ok=true
+2026-12-27 05:49:12.317 [robin] card shown chars=1057 at 596,796 519x234 ttl=61000ms
+2026-12-27 05:49:12.317 [robin] choice card dB shown chars=1057 ttl=60000ms
+2026-12-27 05:49:12.926 [robin] card hidden
+2026-12-27 05:49:12.926 [robin] choice dB ok=true
+2026-12-27 05:49:12.941 [robin] card shown chars=16152 at 600,796 510x234 ttl=61000ms
+2026-12-27 05:49:12.941 [robin] choice card dC0 shown chars=16152 ttl=60000ms
+2026-12-27 05:49:12.988 [robin] card hidden
+2026-12-27 05:49:12.988 [robin] choice dC0 ok=false why=replaced
+2026-12-27 05:49:13.007 [robin] card shown chars=8634 at 727,796 256x234 ttl=61000ms
+2026-12-27 05:49:13.007 [robin] choice card dC1 shown chars=8634 ttl=60000ms
+2026-12-27 05:49:13.044 [robin] card hidden
+2026-12-27 05:49:13.044 [robin] choice dC1 ok=false why=replaced
+2026-12-27 05:49:13.051 [robin] card shown chars=1030 at 596,266 519x234 ttl=61000ms
+2026-12-27 05:49:13.051 [robin] choice card dWide shown chars=1030 ttl=60000ms
+2026-12-27 05:49:13.657 [robin] card hidden
+2026-12-27 05:49:13.657 [robin] choice dWide ok=false
+2026-12-27 05:49:13.658 [robin] card shown chars=67 at 625,87 460x39 ttl=6000ms
+2026-12-27 05:49:13.671 [robin] card shown chars=1057 at 597,796 516x234 ttl=61000ms
+2026-12-27 05:49:13.671 [robin] choice card dD shown chars=1057 ttl=60000ms
+2026-12-27 05:49:13.671 [robin] card hidden
+2026-12-27 05:49:13.671 [robin] choice dD ok=false why=replaced
+2026-12-27 05:49:13.672 [robin] card shown chars=38 at 709,949 293x81 ttl=61000ms
+2026-12-27 05:49:13.672 [robin] choice card dE shown chars=38 ttl=60000ms
+2026-12-27 05:49:14.288 [robin] card hidden
+2026-12-27 05:49:14.288 [robin] choice dE ok=true
+2026-12-27 05:49:14.302 [robin] card shown chars=1057 at 596,796 519x234 ttl=61000ms
+2026-12-27 05:49:14.302 [robin] choice card dF shown chars=1057 ttl=60000ms
+2026-12-27 05:49:14.302 [robin] card hidden
+2026-12-27 05:49:14.320 [robin] card shown chars=9 at -1967,1571 94x39 ttl=8000ms
+2026-12-27 05:49:14.322 [robin] card shown chars=2400 at -2180,1418 520x192 ttl=8000ms
+FAILED line 286: A: all 20 lines show, not 10
+FAILED line 286: B: all 28 lines show, not 10
+FAILED line 303: C: the daemon gets one no when the full text cannot fit
+FAILED line 304: C: no approval is pending
+FAILED line 305: C: all controls have gone
+FAILED line 303: C: the daemon gets one no when the full text cannot fit
+FAILED line 304: C: no approval is pending
+FAILED line 305: C: all controls have gone
+FAILED line 318: the card uses spare width and keeps the buttons on screen
+FAILED line 320: the final component fits at the wider measurement
+10 failed

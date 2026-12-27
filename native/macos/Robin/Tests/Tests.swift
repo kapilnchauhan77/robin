@@ -31,6 +31,8 @@ struct Tests {
                 appNames()
                 tasksTests()
             case "mark": markReturnTests()
+            case "panelshots": panelSnapshotTests()
+            case "panel-snapshot": PanelSnapshot.command(ProcessInfo.processInfo.environment["ROBIN_PANEL_SNAPSHOT_DIR"] ?? "")
             case "bar":
                 barTests()
                 barPlaceTests()
@@ -69,6 +71,7 @@ struct Tests {
         barLogicTests()
         barTests()
         barPlaceTests()
+        panelSnapshotTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

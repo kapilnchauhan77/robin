@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: verify/panel-snapshot-args.sh
+# defect: scripts/test-swift.sh:10 edit: a second argument is accepted
+# exit: 1
+# digest: 998233e077840dc3
+FAIL  panel-snapshot-args. a planted defect made the check fail at scripts/test-swift.sh:10: edit: a second argument is accepted (exit 1)
+FAILED: [--panel-snapshot <tmp>/tmp.RmfVBOWTMk extra] exit 0: 2026-12-27 07:02:10.794 [robin] bar typed chars=20 pasted=0
+2026-12-27 07:02:13.918 [robin] bar typed chars=20 pasted=0
+FAILED: a refused run wrote files

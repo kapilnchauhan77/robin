@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --panelshots
+# defect: native/macos/Robin/Tests/PanelSnapshot.swift:139 edit: a failed write leaves the pictures it made
+# exit: 1
+# digest: 0ec8ac8b6b8d5248
+FAIL  panel-snapshot-folder. a planted defect made the check fail at native/macos/Robin/Tests/PanelSnapshot.swift:139: edit: a failed write leaves the pictures it made (exit 1)
+FAILED line 80: roll back only the picture this run wrote
+1 failed

@@ -1141,3 +1141,11 @@ ts	id	event	commit	hash	note	result
 2026-12-27T16:30:04Z	voice-accuracy-socket	mutate	6b54eae	0b0c870454f909e2	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/voice-accuracy-socket.txt	killed 1 of 1
 2026-12-27T16:31:11Z	voice-accuracy-hands	sync	6b54eae	607c97494f1110ad	The isolated settings, JSON and Lines literal entry and private daemon cases passed. The tests caught the scoped changes to identity, deadline, names, approvals, dispatch and opt-in. These use simulated input, a fake model and a synthetic editor. Speech recognition itself is tested separately.	holds
 2026-12-27T16:31:11Z	voice-accuracy-socket	sync	6b54eae	0b0c870454f909e2	The isolated settings, JSON and Lines literal entry and private daemon cases passed. The tests caught the scoped changes to identity, deadline, names, approvals, dispatch and opt-in. These use simulated input, a fake model and a synthetic editor. Speech recognition itself is tested separately.	holds
+2026-12-27T16:44:41Z	lines-reply-guidance	run	1cdef33	5204c000ce237519	exit 0, 30.4 s	holds
+2026-12-27T16:45:13Z	voice-accuracy-hands	run	1cdef33	b0fb38ca1f52d150	exit 0, 0.3 s	holds
+2026-12-27T16:45:15Z	held-transcript	run	1cdef33	e767f669642cd106	exit 0, 21 s	holds
+2026-12-27T16:45:37Z	held-nudge	run	1cdef33	32957ac40fc11837	exit 0, 2.4 s	holds
+2026-12-27T16:45:58Z	lines-reply-guidance	sync	1cdef33	5204c000ce237519	Passed the focused daemon check after combining Mail, held speech, and text refinement on 1cdef33. Simulated inputs only.	holds
+2026-12-27T16:45:59Z	voice-accuracy-hands	sync	1cdef33	b0fb38ca1f52d150	Passed the focused daemon check after combining Mail, held speech, and text refinement on 1cdef33. Simulated inputs only.	holds
+2026-12-27T16:46:00Z	held-transcript	sync	1cdef33	e767f669642cd106	Passed the focused daemon check after combining Mail, held speech, and text refinement on 1cdef33. Simulated inputs only.	holds
+2026-12-27T16:46:01Z	held-nudge	sync	1cdef33	32957ac40fc11837	Passed the focused daemon check after combining Mail, held speech, and text refinement on 1cdef33. Simulated inputs only.	holds

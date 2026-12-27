@@ -10,7 +10,7 @@ import Speech
 enum RecogniserPlan {
     struct Step: Equatable, Sendable {
         var locale: String
-        /// Only English may fetch its model by itself, as before. Another language only with the Download button.
+        /// Only default regional English may fetch a model automatically.
         var mayDownload: Bool
     }
 
@@ -25,22 +25,30 @@ enum RecogniserPlan {
     }
 
     /// `wanted`: nil is English for the region (`region`), as before. `previous`: the locale that listened until now, which
-    /// stays when the new one cannot start. English is never the quiet answer to a failed language: it is the old recogniser
-    /// or, at launch, the one Robin has to listen with, and in both cases the report says that it is not what was chosen.
+    /// stays when the new one cannot start and its model is installed. At launch a named locale can fall back to an
+    /// installed English model. The result reports when the chosen locale did not start.
     static func steps(wanted: String?, region: String, previous: String?) -> [Step] {
-        let english = [Step(locale: region, mayDownload: true)] + (Tongues.canonical(region) == "en-us" ? [] : [Step(locale: "en-US", mayDownload: true)])
-        guard let wanted, !Tongues.isEnglish(wanted) else { return english }
-        var out = [Step(locale: wanted, mayDownload: false)]
-        if let previous, !previous.isEmpty, Tongues.canonical(previous) != Tongues.canonical(wanted) {
-            out.append(Step(locale: previous, mayDownload: Tongues.isEnglish(previous)))
-            return out
+        let explicitEnglish = wanted.flatMap(EnglishVoiceLocale.init(locale:))
+        let english = Tongues.canonical(region) == "en-us" ? [region] : [region, "en-US"]
+        guard let wanted, !Tongues.isEnglish(wanted) || explicitEnglish != nil else {
+            return english.map { Step(locale: $0, mayDownload: true) }
         }
-        return out + english
+        var out = [Step(locale: wanted, mayDownload: false)]
+        if let previous, !previous.isEmpty, Tongues.canonical(previous) != Tongues.canonical(wanted),
+           explicitEnglish == nil || Tongues.isEnglish(previous) {
+            out.append(Step(locale: previous, mayDownload: false))
+            if explicitEnglish == nil { return out }
+        }
+        let fallbacks = english.filter { locale in
+            (explicitEnglish == nil || Tongues.isEnglish(locale)) &&
+                !out.contains { Tongues.canonical($0.locale) == Tongues.canonical(locale) }
+        }
+        return out + fallbacks.map { Step(locale: $0, mayDownload: false) }
     }
 
     static func run(_ steps: [Step], wanted: String?, installed: (String) async -> Bool,
                     start: (String, Bool) async -> Bool) async -> Outcome {
-        let english = wanted.map(Tongues.isEnglish) ?? true
+        let regionalEnglish = wanted == nil || (wanted.map(Tongues.isEnglish) == true && wanted.flatMap(EnglishVoiceLocale.init(locale:)) == nil)
         var first: Why?
         for (i, s) in steps.enumerated() {
             if !s.mayDownload, !(await installed(s.locale)) {
@@ -49,11 +57,11 @@ enum RecogniserPlan {
             }
             if await start(s.locale, s.mayDownload) {
                 let isWanted = wanted.map { Tongues.canonical($0) == Tongues.canonical(s.locale) } ?? true
-                return Outcome(running: s.locale, why: isWanted || english ? nil : first ?? .start)
+                return Outcome(running: s.locale, why: isWanted || regionalEnglish ? nil : first ?? .start)
             }
             if i == 0 { first = .start }
         }
-        return Outcome(running: nil, why: english ? nil : first)
+        return Outcome(running: nil, why: regionalEnglish ? nil : first)
     }
 }
 
@@ -129,12 +137,14 @@ final class VoiceLanguageController: ObservableObject {
     /// What the row under the picker says (PK8 5.5).
     enum Row: Equatable {
         case ready
+        case starting(String)
         /// "Needs Apple's German speech model. Apple doesn't show its size." and Download.
         case needsModel(String)
         /// "Downloading… 42%" and Cancel. `percent` nil: the model is there and starts.
         case downloading(String, percent: Int?)
         /// "Apple's German speech model could not be loaded." with Try again and Use English.
         case failed(String)
+        case unavailable(String)
         /// A sentence: Robin does not know the language, or its helper is too old.
         case note(String)
     }
@@ -155,6 +165,7 @@ final class VoiceLanguageController: ObservableObject {
     // State.
     private(set) var selected: String?
     private(set) var daemonKnows = false
+    private var englishLocales: Set<EnglishVoiceLocale> = []
     /// The locale that listens. Empty: none.
     private(set) var active = ""
     private(set) var englishLocale = "en-US"
@@ -162,7 +173,7 @@ final class VoiceLanguageController: ObservableObject {
     private var note: VoiceLanguageChoice.Note?
     /// The target the user picked or the file names, whose model is missing, downloads or did not start. `value` is what
     /// `voice_language` becomes when it works.
-    private struct Target { var tongue: Tongue; var value: String }
+    private struct Target { var locale: String; var name: String; var value: String }
     private var awaiting: Target?
     private var failure: RecogniserPlan.Why?
     private var phase: Row?
@@ -193,8 +204,11 @@ final class VoiceLanguageController: ObservableObject {
     /// tables offers any.
     var choices: [(value: String?, title: String)] {
         var out: [(value: String?, title: String)] = [(value: nil, title: "English (your region)")]
-        guard daemonKnows, !tongues.offered.isEmpty else { return out }
+        guard daemonKnows, !tongues.offered.isEmpty || !englishLocales.isEmpty else { return out }
         out.append((value: "system", title: "Same as this Mac"))
+        for english in EnglishVoiceLocale.allCases where englishLocales.contains(english) {
+            out.append((value: english.rawValue, title: english.title))
+        }
         for t in tongues.offered { out.append((value: t.locale, title: t.englishName)) }
         return out
     }
@@ -206,14 +220,38 @@ final class VoiceLanguageController: ObservableObject {
     }
 
     /// The locale Robin should listen in. nil: English for the region.
-    var wantedLocale: String? { if case .language(let t) = wanted { t.locale } else { nil } }
+    var wantedLocale: String? { wanted.target?.locale }
+
+    var fallbackDescription: String? {
+        let choosing = awaiting.flatMap { EnglishVoiceLocale(locale: $0.locale) }
+        let english: EnglishVoiceLocale
+        if let choosing { english = choosing }
+        else if case .englishLocale(let current) = wanted { english = current }
+        else { return nil }
+        guard active != english.rawValue else { return nil }
+        if active.isEmpty {
+            return failure != nil || (choosing != nil && phase == nil) ? "Robin is not listening. You can still type." : nil
+        }
+        return "Robin is listening in \(Self.localeName(active))."
+    }
+
+    static func localeName(_ locale: String) -> String {
+        if let english = EnglishVoiceLocale(locale: locale) { return english.title }
+        if Tongues.isEnglish(locale) { return Locale(identifier: "en").localizedString(forIdentifier: locale) ?? locale }
+        return Tongues.name(of: locale)
+    }
 
     // MARK: what robind and the file say
 
     /// The value of `voice_language` robind uses, from every `settings_state`. `known`: the state has the key, so robind
     /// has the tables. An older robind does not: it only knows English, so Robin listens in English.
-    func setting(_ value: String?, daemonKnows known: Bool) {
+    func setting(_ value: String?, daemonKnows known: Bool, englishLocales: Set<EnglishVoiceLocale> = []) {
         daemonKnows = known
+        self.englishLocales = known ? englishLocales : []
+        if let a = awaiting, let english = EnglishVoiceLocale(locale: a.value), !self.englishLocales.contains(english) {
+            dropPending()
+        }
+        let value = value.flatMap(EnglishVoiceLocale.init(locale:)).map(\.rawValue) ?? value
         if value != selected {
             selected = value
             // Something else changed the setting (a voice command, the file): what waited for a model is not wanted any more.
@@ -223,24 +261,32 @@ final class VoiceLanguageController: ObservableObject {
     }
 
     private func evaluate() {
-        let c = VoiceLanguageChoice.resolve(selected: selected, tongues: tongues, systemLanguage: systemLanguage)
+        let c = resolve(selected)
         wanted = daemonKnows ? c.wanted : .english
         note = daemonKnows ? c.note : nil
         let w = wantedLocale
         lock.withLock { spoken = w.map(Tongues.base) ?? "en" }
         if asked == nil || asked! != w {
+            failure = nil
+            // A quick switch back still needs a fresh start before reporting an exact match.
+            if case .englishLocale(let english) = wanted, active == english.rawValue { active = "" }
             asked = .some(w)
+            sendSpeech()
             listener?.listen(in: w)
             Task { [self] in
                 // Changing the listener must not wait for Apple's asset lookup.
                 guard let w, !reserved.contains(w), await models.installed(w),
                       asked == .some(w), !reserved.contains(w), await models.reserve(w) else { return }
                 if asked == .some(w) || active == w { noteReserved(w) }
-                else { await models.release(w) }
+                else if !reserved.contains(w) { await models.release(w) }
             }
         }
         refreshRow()
         sendSpeech()
+    }
+
+    private func resolve(_ value: String?) -> VoiceLanguageChoice {
+        .resolve(selected: value, tongues: tongues, systemLanguage: systemLanguage, englishLocales: englishLocales)
     }
 
     private func noteReserved(_ l: String) { if !reserved.contains(l) { reserved.append(l) } }
@@ -250,12 +296,20 @@ final class VoiceLanguageController: ObservableObject {
     /// The recogniser started in `locale`, or stopped (empty). `why`: the language that is wanted did not start, and
     /// `locale` is what listens instead.
     func recogniser(running locale: String, why: RecogniserPlan.Why?) {
+        let locale = EnglishVoiceLocale(locale: locale)?.rawValue ?? locale
         active = locale
-        if locale.isEmpty { return sendSpeech() }
+        if locale.isEmpty, why == nil {
+            refreshRow()
+            return sendSpeech()
+        }
         if Tongues.isEnglish(locale) { englishLocale = locale }
         failure = why
-        if why == .notInstalled, case .language(let t) = wanted, awaiting == nil, job == nil {
-            awaiting = Target(tongue: t, value: selected ?? t.locale)
+        if let target = wanted.target, let why, awaiting == nil, job == nil,
+           why == .notInstalled || EnglishVoiceLocale(locale: target.locale) != nil {
+            awaiting = Target(locale: target.locale, name: target.name, value: selected ?? target.locale)
+        } else if let a = awaiting, job == nil, a.value == selected,
+                  EnglishVoiceLocale(locale: a.locale) != nil, locale == a.locale, why == nil {
+            dropPending()
         }
         // Apple keeps five places. Only what listens and what is wanted keeps one.
         let keep = [locale] + (wantedLocale.map { [$0] } ?? [])
@@ -277,43 +331,71 @@ final class VoiceLanguageController: ObservableObject {
     /// A new connection to robind: it knows nothing of the old one.
     func connected() { sendSpeech(force: true) }
 
+    func disconnected() {
+        if let awaiting, EnglishVoiceLocale(locale: awaiting.locale) != nil {
+            if awaiting.value == selected { cancelJob() }
+            else { dropPending() }
+            refreshRow()
+        }
+    }
+
     // MARK: what the user does
 
     /// A choice of the picker. Nothing is written for a language until its model is here and starts.
     func pick(_ value: String?) {
+        let value = value.flatMap(EnglishVoiceLocale.init(locale:)).map(\.rawValue) ?? value
+        let choice = resolve(value)
+        guard value == nil || (daemonKnows && (value == "system" || choice.wanted.target != nil)) else { return }
         cancelJob()
         awaiting = nil; failure = nil; attemptFailed = false
-        guard let value else { return writeIfNew(nil) }
-        guard daemonKnows else { return }
-        let target: Tongue?
-        if value == "system" { target = tongues.offered(base: systemLanguage) }
-        else if let t = tongues.offered(locale: value) { target = t }
-        else { return }
         // The Mac speaks English, or a language Robin does not offer: "system" is English and says so.
-        guard let t = target else { return writeIfNew(value) }
-        let a = Target(tongue: t, value: value)
+        guard let value, let target = choice.wanted.target else { return writeIfNew(value) }
+        let a = Target(locale: target.locale, name: target.name, value: value)
+        checkInstalled(a)
+    }
+
+    private func checkInstalled(_ a: Target) {
         awaiting = a
-        phase = .downloading(t.englishName, percent: nil)
+        phase = .downloading(a.name, percent: nil)
         refreshRow()
         let mine = token
         Task { [self] in
-            let there = await models.installed(t.locale)
+            let there = await models.installed(a.locale)
             guard token == mine else { return }
             if there { activate(a, install: false) } else { phase = nil; refreshRow() }
         }
     }
 
-    /// The Download button, and Try again.
+    /// Only an explicit Download can fetch a regional English model.
     func download() {
-        guard let a = awaiting else { return }
+        guard let a = recoveryTarget else { return }
         failure = nil; attemptFailed = false
         activate(a, install: models.canInstall)
     }
 
+    func retry() {
+        guard let a = recoveryTarget else { return }
+        if EnglishVoiceLocale(locale: a.locale) != nil {
+            cancelJob()
+            failure = nil; attemptFailed = false
+            checkInstalled(a)
+        } else { download() }
+    }
+
+    private var recoveryTarget: Target? {
+        if let awaiting { return awaiting }
+        guard case .englishLocale(let english) = wanted else { return nil }
+        return Target(locale: english.rawValue, name: english.title, value: english.rawValue)
+    }
+
     func cancel() {
         guard job != nil || phase != nil else { return }
-        cancelJob()
-        attemptFailed = false
+        if let awaiting, awaiting.value != selected, EnglishVoiceLocale(locale: awaiting.locale) != nil {
+            dropPending()
+        } else {
+            cancelJob()
+            attemptFailed = false
+        }
         refreshRow()
     }
 
@@ -345,7 +427,7 @@ final class VoiceLanguageController: ObservableObject {
     /// or of one that the user cancelled, changes nothing.
     private func activate(_ a: Target, install: Bool) {
         cancelJob()
-        let t = token, loc = a.tongue.locale, name = a.tongue.englishName
+        let t = token, loc = a.locale, name = a.name
         awaiting = a
         phase = .downloading(name, percent: install ? 0 : nil)
         refreshRow()
@@ -353,6 +435,7 @@ final class VoiceLanguageController: ObservableObject {
             var kind = RecogniserPlan.Why.start
             do {
                 if install, !(await models.installed(loc)) {
+                    guard token == t else { return }
                     kind = .notInstalled
                     try await models.install(loc) { p in
                         Task { @MainActor [weak self] in self?.progress(p, token: t, name: name) }
@@ -366,15 +449,21 @@ final class VoiceLanguageController: ObservableObject {
                 refreshRow()
                 try await models.probe(loc)
                 guard token == t else { return }
-                guard await models.reserve(loc) else { throw SpeechModelUnavailable() }
-                guard token == t else { await models.release(loc); return }
+                if !reserved.contains(loc) {
+                    guard await models.reserve(loc) else { throw SpeechModelUnavailable() }
+                    guard token == t else {
+                        if active == loc || wantedLocale == loc { noteReserved(loc) }
+                        else if !reserved.contains(loc) { await models.release(loc) }
+                        return
+                    }
+                }
                 noteReserved(loc)
                 awaiting = nil; failure = nil; attemptFailed = false; phase = nil; job = nil
                 if selected != a.value { write(a.value) } else { asked = nil; evaluate() }
                 refreshRow()
             } catch {
                 guard token == t else { return }
-                log("voice language \(a.tongue.code) did not \(kind == .notInstalled ? "install" : "start")")
+                log("voice language \(loc) did not \(kind == .notInstalled ? "install" : "start")")
                 phase = nil; job = nil
                 failure = kind; attemptFailed = true
                 refreshRow()
@@ -397,11 +486,15 @@ final class VoiceLanguageController: ObservableObject {
         let next: Row
         if let p = phase { next = p }
         else if let a = awaiting, !models.canInstall {
-            next = .note("On-device speech for \(a.tongue.englishName) is unavailable. You can still type.")
+            next = EnglishVoiceLocale(locale: a.locale) != nil ? .unavailable(a.name)
+                : .note("On-device speech for \(a.name) is unavailable. You can still type.")
         } else if let a = awaiting {
-            next = attemptFailed || failure == .start ? .failed(a.tongue.englishName) : .needsModel(a.tongue.englishName)
-        } else if case .language(let t) = wanted, let f = failure {
-            next = f == .notInstalled ? .needsModel(t.englishName) : .failed(t.englishName)
+            next = attemptFailed || failure == .start ? .failed(a.name) : .needsModel(a.name)
+        } else if let target = wanted.target, let f = failure {
+            if !models.canInstall, case .englishLocale = wanted { next = .unavailable(target.name) }
+            else { next = f == .notInstalled ? .needsModel(target.name) : .failed(target.name) }
+        } else if case .englishLocale(let english) = wanted, active != english.rawValue {
+            next = .starting(english.title)
         } else if let n = note {
             switch n {
             case .systemUnknown(let l):

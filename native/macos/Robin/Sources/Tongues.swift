@@ -94,7 +94,44 @@ struct Tongues: Sendable {
 /// is not offered counts as English too (robind reports it as a problem of the key).
 enum Wanted: Equatable, Sendable {
     case english
+    case englishLocale(EnglishVoiceLocale)
     case language(Tongue)
+
+    var target: (locale: String, name: String)? {
+        switch self {
+        case .english: nil
+        case .englishLocale(let english): (english.rawValue, english.title)
+        case .language(let tongue): (tongue.locale, tongue.englishName)
+        }
+    }
+}
+
+enum EnglishVoiceLocale: String, CaseIterable, Sendable {
+    case us = "en-US"
+    case uk = "en-GB"
+
+    init?(locale: String) {
+        let canonical = Tongues.canonical(locale)
+        guard let match = Self.allCases.first(where: { Tongues.canonical($0.rawValue) == canonical }) else { return nil }
+        self = match
+    }
+
+    var title: String {
+        switch self {
+        case .us: "English (US)"
+        case .uk: "English (UK)"
+        }
+    }
+}
+
+/// An optional capability. Malformed announcements must not hide the rest of Settings.
+struct EnglishVoiceLocales: Decodable, Equatable, Sendable {
+    let values: Set<EnglishVoiceLocale>
+
+    init(from decoder: Decoder) throws {
+        let locales = (try? decoder.singleValueContainer().decode([String].self)) ?? []
+        values = Set(locales.compactMap(EnglishVoiceLocale.init(locale:)))
+    }
 }
 
 struct VoiceLanguageChoice: Equatable, Sendable {
@@ -110,13 +147,17 @@ struct VoiceLanguageChoice: Equatable, Sendable {
     }
 
     /// `selected`: the value of `voice_language`: nil, `system` or a locale. `systemLanguage`: the Mac's language code.
-    static func resolve(selected: String?, tongues: Tongues, systemLanguage: String?) -> VoiceLanguageChoice {
+    static func resolve(selected: String?, tongues: Tongues, systemLanguage: String?,
+                        englishLocales: Set<EnglishVoiceLocale> = []) -> VoiceLanguageChoice {
         guard let selected, !selected.isEmpty else { return .init(wanted: .english, note: nil) }
         if selected == "system" {
             if let t = tongues.offered(base: systemLanguage) { return .init(wanted: .language(t), note: nil) }
             // English is the system language: nothing to say.
             if systemLanguage.map(Tongues.isEnglish) ?? true { return .init(wanted: .english, note: nil) }
             return .init(wanted: .english, note: .systemUnknown(systemLanguage ?? ""))
+        }
+        if let english = EnglishVoiceLocale(locale: selected), englishLocales.contains(english) {
+            return .init(wanted: .englishLocale(english), note: nil)
         }
         if let t = tongues.offered(locale: selected) { return .init(wanted: .language(t), note: nil) }
         return .init(wanted: .english, note: .notOffered(selected))

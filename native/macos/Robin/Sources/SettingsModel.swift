@@ -149,6 +149,7 @@ struct SettingsState: Decodable, Equatable, Sendable {
     var replyTo: Int?
     var settingsFile: FileState
     var settings: Values
+    var englishLocales: EnglishVoiceLocales?
     var handsPlanner: HandsPlanner?
     var restartNeeded: [String]
     var lessonsSilent: Bool
@@ -833,6 +834,7 @@ final class SettingsModel: ObservableObject {
     private var replies: [Int: CheckedContinuation<Reply?, Never>] = [:]
     /// The robind of the current connection has sent its state.
     private var fresh = false
+    private var voiceFileWatch: Task<Void, Never>?
     private var lostCheck: Task<Void, Never>?
 
     /// What the controls show until robind confirms it.
@@ -867,20 +869,28 @@ final class SettingsModel: ObservableObject {
     private var lastHeadline: Headline?
 
     /// The voice language: its row, its download and the messages to robind (VoiceLanguage.swift).
-    let language = VoiceLanguageController(tongues: Tongues.shared(), models: SpeechBackendModels.current,
-                                           systemLanguage: Locale.current.language.languageCode?.identifier)
+    let language: VoiceLanguageController
     private var followingLanguage: AnyCancellable?
 
-    init(files: RobinFiles?) {
+    init(files: RobinFiles?, language: VoiceLanguageController? = nil) {
         self.files = files
+        self.language = language ?? VoiceLanguageController(tongues: Tongues.shared(), models: SpeechBackendModels.current,
+                                                            systemLanguage: Locale.current.language.languageCode?.identifier)
         watching = objectWillChange.sink { [weak self] in self?.headlineMayChange() }
-        followingLanguage = language.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
-        language.write = { [weak self] v in self?.set(.voiceLanguage, v.map { .text($0) } ?? .null) }
+        followingLanguage = self.language.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        self.language.write = { [weak self] v in self?.set(.voiceLanguage, v.map { .text($0) } ?? .null) }
         clockTick()
     }
 
     /// robind has the key `voice_language`, so it has the word tables. An older robind does not: it only knows English.
-    var daemonKnowsLanguages: Bool { state?.settings.newer[.voiceLanguage] != nil }
+    @discardableResult
+    func followVoiceLanguage() -> Bool {
+        language.setting(text(.voiceLanguage), daemonKnows: state?.reports(.voiceLanguage) == true,
+                         englishLocales: state?.englishLocales?.values ?? [])
+        return fresh
+    }
+
+    var voiceLanguageEditable: Bool { live && fresh }
 
     // MARK: headline
 
@@ -1047,6 +1057,7 @@ final class SettingsModel: ObservableObject {
 
     func connected() {
         fresh = false
+        stopVoiceFileWatch()
         link += 1
         lostCheck?.cancel()
         if offline { offline = false }
@@ -1058,6 +1069,8 @@ final class SettingsModel: ObservableObject {
 
     func disconnected() {
         fresh = false
+        stopVoiceFileWatch()
+        language.disconnected()
         link += 1
         let open = replies
         replies = [:]
@@ -1205,9 +1218,47 @@ final class SettingsModel: ObservableObject {
         // me.md was changed outside while nothing here waits to be saved. One that robind can't read keeps its old `rev`.
         if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.broken || s.me.file.rev != meBase { openMe() }
         valuesChanged()
+        followExternalVoiceEdits(s.englishLocales?.values ?? [])
         answer(new.replyTo, .state(new))
         // robind did not answer the check of a rule being written: again, now that it is there.
         if first || wordCheck == nil { checkWords() }
+    }
+
+    private func followExternalVoiceEdits(_ locales: Set<EnglishVoiceLocale>) {
+        guard files != nil, !locales.isEmpty else { return stopVoiceFileWatch() }
+        guard voiceFileWatch == nil else { return }
+        // The regular settings subscription is only open while the window is visible.
+        voiceFileWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self else { return }
+                await self.reloadExternalVoiceChoice()
+            }
+        }
+    }
+
+    private func stopVoiceFileWatch() {
+        voiceFileWatch?.cancel()
+        voiceFileWatch = nil
+    }
+
+    func reloadExternalVoiceChoice() async {
+        guard !visible, fresh, !savingSettings, let url = files?.settings,
+              let state, let locales = state.englishLocales?.values, !locales.isEmpty else { return }
+        let revision = state.settingsFile.rev, connection = link
+        let previous = state.value(.voiceLanguage)
+        let updated = await onDisk {
+            guard let read = try? SettingsFile.read(url) else { return nil as (String, SettingValue)? }
+            let value = read.json["voice_language"].flatMap(SettingValue.init(json:)) ?? .null
+            return (read.rev, value)
+        }
+        guard !Task.isCancelled, link == connection, !savingSettings, self.state == state,
+              let (diskRevision, next) = updated, diskRevision != revision, next != previous else { return }
+        func supported(_ value: SettingValue) -> Bool {
+            guard case .text(let text) = value, let english = EnglishVoiceLocale(locale: text) else { return false }
+            return locales.contains(english)
+        }
+        if supported(next) || supported(previous) { _ = await request("settings_reload") }
     }
 
     /// robind has spoken again after a save that it did not confirm in time: what it says now is what applies, also when
@@ -1352,6 +1403,9 @@ final class SettingsModel: ObservableObject {
     func set(_ k: SettingKey, _ v: SettingValue, bySpeech: Bool = false) {
         if k == .plannerPreview {
             guard !bySpeech, plannerPreviewEditable, case .bool = v else { return }
+        }
+        if k == .voiceLanguage, case .text(let locale) = v, let english = EnglishVoiceLocale(locale: locale) {
+            guard fresh, state?.englishLocales?.values.contains(english) == true else { return }
         }
         guard files != nil, bySpeech || v != value(k) || notes[k.row] != nil else { return }
         if bySpeech { spoken.insert(k) } else { spoken.remove(k) }

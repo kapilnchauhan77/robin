@@ -40,9 +40,14 @@ private final class FakeModels: SpeechModels, @unchecked Sendable {
     private var _log: [String] = []
     private var _reserved: [String] = []
     var failInstall = false, failProbe = false, installGate: Gate?, reserveGate: Gate?
+    var probeGate: Gate?
+    let canInstall: Bool
     /// Apple's limit.
     var maxReserved = 5
-    init(installed: [String] = []) { _installed = Set(installed) }
+    init(installed: [String] = [], canInstall: Bool = true) {
+        _installed = Set(installed)
+        self.canInstall = canInstall
+    }
     var log: [String] { lock.withLock { _log } }
     var reserved: [String] { lock.withLock { _reserved } }
     func count(_ prefix: String) -> Int { log.filter { $0.hasPrefix(prefix) }.count }
@@ -56,6 +61,7 @@ private final class FakeModels: SpeechModels, @unchecked Sendable {
     }
     func probe(_ l: String) async throws {
         lock.withLock { _log.append("probe \(l)") }
+        if let probeGate { await probeGate.wait() }
         if failProbe { throw Failure() }
     }
     func reserve(_ l: String) async -> Bool {
@@ -99,16 +105,17 @@ private func table(checked: Set<String>) -> Tongues { Tongues.parse(tableData(ch
     /// robind answers a write with the new setting.
     var robindConfirms = true
 
-    init(installed: [String] = [], checked: Set<String> = ["de", "es"], known: Bool = true, selected: String? = nil, system: String? = "en") {
-        models = FakeModels(installed: installed)
+    init(installed: [String] = [], checked: Set<String> = ["de", "es"], known: Bool = true, selected: String? = nil,
+         system: String? = "en", englishLocales: Set<EnglishVoiceLocale> = [], canInstall: Bool = true) {
+        models = FakeModels(installed: installed, canInstall: canInstall)
         c = VoiceLanguageController(tongues: table(checked: checked), models: models, systemLanguage: system)
         c.listener = ears
         c.send = { [unowned self] in self.sent.append($0) }
         c.write = { [unowned self] v in
             self.written.append(v)
-            if self.robindConfirms { self.c.setting(v, daemonKnows: known) }
+            if self.robindConfirms { self.c.setting(v, daemonKnows: known, englishLocales: englishLocales) }
         }
-        c.setting(selected, daemonKnows: known)
+        c.setting(selected, daemonKnows: known, englishLocales: englishLocales)
     }
 
     func until(_ what: String, _ ok: () -> Bool) async {
@@ -128,6 +135,9 @@ func voiceLanguageTests() async -> Int {
     theTableIsReadOrRefused()
     theSettingMeansOneLanguage()
     await theRecogniserIsChosenWithoutADownload()
+    await explicitEnglishDoesNotDownloadItsFallback()
+    await explicitEnglishChoiceAndRecovery()
+    await explicitEnglishLateProbeCannotChangeTheSetting()
     await anOlderRobindListensInEnglish()
     await browsingDownloadsNothing()
     await aModelThatIsMissingWaitsForTheButton()
@@ -184,36 +194,119 @@ private func theSettingMeansOneLanguage() {
 
 // MARK: the recogniser
 
+private func explicitEnglishDoesNotDownloadItsFallback() async {
+    let wanted = "en-GB"
+    let steps = RecogniserPlan.steps(wanted: wanted, region: "en-US", previous: nil)
+    var starts: [RecogniserPlan.Step] = []
+    let out = await RecogniserPlan.run(steps, wanted: wanted, installed: { $0 == "en-US" }, start: {
+        starts.append(.init(locale: $0, mayDownload: $1))
+        return true
+    })
+    check(starts == [.init(locale: "en-US", mayDownload: false)], "explicit English only starts installed fallbacks")
+    check(out == .init(running: "en-US", why: .notInstalled), "explicit English reports the missing choice with its fallback")
+}
+
+private func runRecogniserPlan(_ steps: [RecogniserPlan.Step], wanted: String?, installed: Set<String>,
+                               fails: Set<String> = []) async -> (RecogniserPlan.Outcome, [String]) {
+    var started: [String] = []
+    let out = await RecogniserPlan.run(steps, wanted: wanted, installed: { installed.contains($0) }, start: {
+        started.append("\($0) \($1)")
+        return !fails.contains($0)
+    })
+    return (out, started)
+}
+
 private func theRecogniserIsChosenWithoutADownload() async {
     typealias P = RecogniserPlan
     check(P.steps(wanted: nil, region: "en-GB", previous: nil) == [.init(locale: "en-GB", mayDownload: true), .init(locale: "en-US", mayDownload: true)],
           "English is the region's, then en-US, as before")
-    check(P.steps(wanted: "de-DE", region: "en-GB", previous: "en-GB") == [.init(locale: "de-DE", mayDownload: false), .init(locale: "en-GB", mayDownload: true)],
-          "a language never downloads, and the old recogniser follows it")
+    check(P.steps(wanted: "de-DE", region: "en-GB", previous: "en-GB") == [.init(locale: "de-DE", mayDownload: false), .init(locale: "en-GB", mayDownload: false)],
+          "a named language and its previous recogniser use installed models only")
     check(P.steps(wanted: "de-DE", region: "en-US", previous: "fr-FR") == [.init(locale: "de-DE", mayDownload: false), .init(locale: "fr-FR", mayDownload: false)],
           "the old one is another language: it does not download either")
     check(P.steps(wanted: "de-DE", region: "en-US", previous: nil).first?.mayDownload == false, "at launch too")
 
-    func run(_ steps: [P.Step], wanted: String?, installed: Set<String>, fails: Set<String> = []) async -> (P.Outcome, [String]) {
-        var started: [String] = []
-        let out = await P.run(steps, wanted: wanted, installed: { installed.contains($0) }, start: { l, dl in started.append("\(l) \(dl)"); return !fails.contains(l) })
-        return (out, started)
-    }
     var results: [(P.Outcome, [String])] = []
     let s = P.steps(wanted: "de-DE", region: "en-US", previous: "en-US")
-    results.append(await run(s, wanted: "de-DE", installed: []))
-    results.append(await run(s, wanted: "de-DE", installed: ["de-DE"], fails: ["de-DE"]))
-    results.append(await run(s, wanted: "de-DE", installed: ["de-DE"]))
-    results.append(await run(P.steps(wanted: nil, region: "en-GB", previous: nil), wanted: nil, installed: [], fails: ["en-GB"]))
-    results.append(await run(P.steps(wanted: "de-DE", region: "en-US", previous: nil), wanted: "de-DE", installed: []))
-    check(results[0].0 == .init(running: "en-US", why: .notInstalled) && results[0].1 == ["en-US true"], "a model that is not here is never started: the old recogniser stays, and it is said why")
-    check(results[1].0 == .init(running: "en-US", why: .start) && results[1].1 == ["de-DE false", "en-US true"], "one that does not start leaves the old one, and says so")
+    results.append(await runRecogniserPlan(s, wanted: "de-DE", installed: ["en-US"]))
+    results.append(await runRecogniserPlan(s, wanted: "de-DE", installed: ["de-DE", "en-US"], fails: ["de-DE"]))
+    results.append(await runRecogniserPlan(s, wanted: "de-DE", installed: ["de-DE"]))
+    results.append(await runRecogniserPlan(P.steps(wanted: nil, region: "en-GB", previous: nil), wanted: nil, installed: [], fails: ["en-GB"]))
+    results.append(await runRecogniserPlan(P.steps(wanted: "de-DE", region: "en-GB", previous: nil), wanted: "de-DE", installed: ["en-US"]))
+    check(results[0].0 == .init(running: "en-US", why: .notInstalled) && results[0].1 == ["en-US false"], "a missing model leaves the installed recogniser and reports why")
+    check(results[1].0 == .init(running: "en-US", why: .start) && results[1].1 == ["de-DE false", "en-US false"], "a model that fails to start leaves the installed recogniser and reports why")
     check(results[2].0 == .init(running: "de-DE", why: nil) && results[2].1 == ["de-DE false"], "one that starts is the recogniser, with nothing to say")
     check(results[3].0 == .init(running: "en-US", why: nil) && results[3].1 == ["en-GB true", "en-US true"], "English falls back to en-US as before, without a report")
-    check(results[4].0 == .init(running: "en-US", why: .notInstalled), "at launch with a language whose model went: English listens, flagged")
+    check(results[4].0 == .init(running: "en-US", why: .notInstalled) && results[4].1 == ["en-US false"], "at launch a missing regional fallback is skipped for an installed fallback")
 }
 
 // MARK: the controller
+
+@MainActor private func explicitEnglishChoiceAndRecovery() async {
+    let english: Set<EnglishVoiceLocale> = [.us, .uk]
+    let r = Rig(installed: ["en-US"], checked: [], selected: "EN_gb", englishLocales: english)
+    check(r.c.choices.map(\.title) == ["English (your region)", "Same as this Mac", "English (US)", "English (UK)"],
+          "the announced English choices appear without checked foreign rows")
+    check(r.ears.asked == ["en-GB"] && r.speech.last == "/en-GB" && r.c.row == .starting("English (UK)"),
+          "the saved locale is wanted while the listener starts")
+    r.c.recogniser(running: "en-US", why: .notInstalled)
+    check(r.speech.last == "en-US/en-GB" && r.c.fallbackDescription == "Robin is listening in English (US).",
+          "the speech message and row disclose the actual fallback")
+    check(r.c.row == .needsModel("English (UK)") && r.c.sayingTongue == nil && r.c.spokenLanguage == "en",
+          "a missing model offers recovery and keeps English words")
+    r.c.connected()
+    check(Array(r.speech.suffix(2)) == ["en-US/en-GB", "en-US/en-GB"], "reconnection repeats the mismatch")
+    r.c.download()
+    await r.c.settled()
+    check(r.models.log.contains("install en-GB") && r.models.log.contains("probe en-GB") && r.ears.asked == ["en-GB", "en-GB"],
+          "Download installs and probes the exact selected locale, then retries the listener")
+    check(r.written.isEmpty && r.c.row == .starting("English (UK)"), "recovery waits for the listener and preserves the saved value")
+    r.c.recogniser(running: "en_GB", why: nil)
+    check(r.c.row == .ready && r.speech.last == "en-GB/en-GB" && r.c.fallbackDescription == nil, "the callback confirms the exact locale")
+    r.c.setting("en-US", daemonKnows: true, englishLocales: english)
+    r.c.setting("en-GB", daemonKnows: true, englishLocales: english)
+    check(Array(r.ears.asked.suffix(2)) == ["en-US", "en-GB"] && r.speech.last == "/en-GB",
+          "switching away and back requires a fresh listener callback")
+    r.c.recogniser(running: "", why: .notInstalled)
+    check(r.c.fallbackDescription == "Robin is not listening. You can still type.", "no installed fallback is disclosed")
+    r.c.setting("en-GB", daemonKnows: true)
+    check(r.ears.asked.last == .some(nil) && r.c.choices.map(\.title) == ["English (your region)"],
+          "a daemon without the announcement restores the old choices")
+
+    let legacy = Rig(checked: [], selected: "en-GB", englishLocales: english, canInstall: false)
+    legacy.c.recogniser(running: "en-US", why: .notInstalled)
+    check(legacy.c.row == .unavailable("English (UK)"), "the legacy route offers retry without Download")
+    legacy.c.retry()
+    await legacy.until("legacy retry returns to its unavailable model") { legacy.c.row == .unavailable("English (UK)") }
+    check(legacy.models.count("install") == 0 && legacy.speech.last == "en-US/en-GB", "legacy retry never installs or changes wanted")
+}
+
+@MainActor private func explicitEnglishLateProbeCannotChangeTheSetting() async {
+    let r = Rig(installed: ["en-US", "en-GB"], checked: [], englishLocales: [.us, .uk])
+    let gate = Gate()
+    r.models.probeGate = gate
+    r.c.pick("en-GB")
+    await r.until("the UK probe started") { r.models.count("probe en-GB") == 1 }
+    r.c.cancel()
+    r.c.pick("en-US")
+    await r.until("the US probe started") { r.models.count("probe en-US") == 1 }
+    gate.release()
+    await r.c.settled()
+    check(r.written == ["en-US"] && r.ears.asked == [nil, "en-US"], "the newer choice alone reaches the setting and listener")
+    check(r.models.count("reserve en-GB") == 0 && r.models.count("install") == 0, "the canceled probe cannot reserve or install")
+
+    let disconnected = Rig(installed: ["en-GB"], checked: [], englishLocales: [.uk])
+    let reconnectGate = Gate()
+    disconnected.models.probeGate = reconnectGate
+    disconnected.c.pick("en-GB")
+    await disconnected.until("the probe is in flight at disconnect") { disconnected.models.count("probe en-GB") == 1 }
+    disconnected.c.disconnected()
+    disconnected.c.setting(nil, daemonKnows: true)
+    reconnectGate.release()
+    disconnected.c.connected()
+    check(disconnected.c.shown == nil && disconnected.written.isEmpty && disconnected.speech.last == "/en-US",
+          "reconnecting without the capability drops the pending choice")
+}
 
 @MainActor private func anOlderRobindListensInEnglish() async {
     let r = Rig(installed: ["de-DE"], known: false, selected: "de-DE")
@@ -400,15 +493,18 @@ private func theRecogniserIsChosenWithoutADownload() async {
 
 @MainActor private func aCodeWrittenByHandWaitsForTheButton() async {
     let r = Rig(selected: "de-DE")
-    check(r.ears.asked.isEmpty || r.ears.asked == [nil], "the file says German: nothing is downloaded to follow it")
-    await r.until("the recogniser is asked for German, to use it if it is there") { r.ears.asked.last == .some("de-DE") }
-    r.c.recogniser(running: "en-US", why: .notInstalled)
+    check(r.ears.asked == ["de-DE"], "a saved German choice reaches the listener immediately")
+    let wanted = r.ears.asked.last ?? nil
+    let steps = RecogniserPlan.steps(wanted: wanted, region: "en-GB", previous: nil)
+    let (outcome, starts) = await runRecogniserPlan(steps, wanted: wanted, installed: [])
+    check(outcome == .init(running: nil, why: .notInstalled) && starts.isEmpty, "with no installed pack, neither German nor an English fallback can start a download")
+    r.c.recogniser(running: outcome.running ?? "", why: outcome.why)
     check(r.c.row == .needsModel("German") && r.models.count("install") == 0 && r.written.isEmpty, "the Download button, and nothing else changes")
     check(r.models.count("reserve") == 0 && r.models.reserved.isEmpty, "no place is reserved for a model that is not here")
     r.c.download()
     await r.c.settled()
-    check(r.models.count("install") == 1 && r.written.isEmpty, "the file already says German: nothing is written again")
-    await r.until("and the recogniser is asked again") { r.ears.asked.filter { $0 == "de-DE" }.count == 2 }
+    check(r.models.log.filter { $0.hasPrefix("install ") } == ["install de-DE"] && r.written.isEmpty, "Download installs only German without rewriting the saved choice")
+    check(r.ears.asked == ["de-DE", "de-DE"], "after Download the recogniser is asked for German again")
     // A code that is not checked.
     let u = Rig(selected: "fr-FR")
     check(u.c.wantedLocale == nil && u.c.row == .note("Robin doesn\u{2019}t offer French yet. It listens in English."), "a code of a language that is not checked is English, with a sentence")

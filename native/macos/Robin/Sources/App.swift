@@ -186,7 +186,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         daemon.start(spawn: !flags.noDaemon)
 
         earsWatch.changed = { [weak self] in self?.model.ears($0) }
-        ears = Ears(daemon: daemon, audioFile: flags.audioFile)
+        ears = Ears(daemon: daemon, audioFile: flags.audioFile, waitForVoiceSettings: !flags.testRun)
         ears.onStatus = { [weak self] s in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.earsWatch.status(s) }
@@ -332,7 +332,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         ink.keepDrawings = model.isOn(.keepDrawings)
         applySettingsKeys()
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
-        model.language.setting(model.text(.voiceLanguage), daemonKnows: model.daemonKnowsLanguages)
+        if model.followVoiceLanguage() { ears.voiceSettingsReceived() }
         model.refreshVoices()
         // Not in the test modes, where the screen is not real.
         if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }

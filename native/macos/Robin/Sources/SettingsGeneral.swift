@@ -57,27 +57,30 @@ struct GeneralTab: View {
         let lang = model.language
         let choices = lang.choices
         let shown = lang.shown
-        let title = choices.first { $0.value == shown }?.title ?? shown.map(Tongues.name(of:)) ?? "English (your region)"
+        let title = choices.first { $0.value == shown }?.title ?? shown.map(VoiceLanguageController.localeName) ?? "English (your region)"
         let sub: String
         switch lang.row {
-        case .ready: sub = lang.wantedLocale == nil ? "" : "Robin\u{2019}s own texts stay in English. Drawing, lessons and jobs by voice need English."
+        case .ready: sub = lang.spokenLanguage == "en" ? "" : "Robin\u{2019}s own texts stay in English. Drawing, lessons and jobs by voice need English."
+        case .starting(let n): sub = "Starting the \(n) speech model\u{2026}"
         case .needsModel(let n): sub = "Needs Apple\u{2019}s \(n) speech model. Apple doesn\u{2019}t show its size."
         case .downloading(let n, let pct): sub = pct.map { "Downloading\u{2026} \($0)%" } ?? "Loading the \(n) speech model\u{2026}"
         case .failed(let n): sub = "Apple\u{2019}s \(n) speech model could not be loaded."
+        case .unavailable(let n): sub = "On-device speech for \(n) is unavailable."
         case .note(let t): sub = t
         }
-        return SettingsRow(title: "Voice language", sub: sub, error: model.fault(.voiceLanguage) ?? model.problem(.voiceLanguage)) {
+        let status = [sub.isEmpty ? nil : sub, lang.fallbackDescription].compactMap { $0 }.joined(separator: " ")
+        return SettingsRow(title: "Voice language", sub: status, error: model.fault(.voiceLanguage) ?? model.problem(.voiceLanguage)) {
             SaveLabel(model: model, row: .voiceLanguage)
             switch lang.row {
-            case .needsModel: PushButton("Download") { lang.download() }.disabled(!model.live)
+            case .needsModel: PushButton("Download") { lang.download() }.disabled(!model.voiceLanguageEditable)
             case .downloading: PushButton("Cancel") { lang.cancel() }
-            case .failed:
-                PushButton("Try again") { lang.download() }.disabled(!model.live)
-                PushButton("Use English") { lang.useEnglish() }.disabled(!model.live)
-            case .ready, .note: EmptyView()
+            case .failed, .unavailable:
+                PushButton("Try again") { lang.retry() }.disabled(!model.voiceLanguageEditable)
+                PushButton("Use English") { lang.useEnglish() }.disabled(!model.voiceLanguageEditable)
+            case .ready, .starting, .note: EmptyView()
             }
             PopUp(name: "Voice language", shown: title, picked: shown, choices: choices) { lang.pick($0) }
-                .disabled(!model.live)
+                .disabled(!model.voiceLanguageEditable)
         }
     }
 

@@ -1,0 +1,14 @@
+# made by 100x verify mutate
+# command: bash verify/english-voice-locales.sh
+# defect: native/macos/Robin/Sources/VoiceLanguage.swift:46 edit: Let a named locale trigger an automatic fallback download
+# exit: 1
+# digest: 691ce7938db02b70
+FAIL  english-voice-locales. a planted defect made the check fail at native/macos/Robin/Sources/VoiceLanguage.swift:46: edit: Let a named locale trigger an automatic fallback download (exit 1)
+2026-12-27 19:24:18.292 [robin] voice language de-DE did not install
+2026-12-27 19:24:18.320 [robin] voice language de-DE did not start
+2026-12-27 19:24:18.340 [robin] voice language de-DE did not install
+2026-12-27 19:24:18.353 [robin] voice language de-DE did not install
+FAILED line 240: at launch a missing regional fallback is skipped for an installed fallback
+FAILED line 205: explicit English only starts installed fallbacks
+FAILED line 500: with no installed pack, neither German nor an English fallback can start a download
+3 failed

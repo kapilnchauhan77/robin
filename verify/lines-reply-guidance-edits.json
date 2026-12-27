@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "text += \"Reply delivery is pending.",
+    "replace": "let _ = \"Reply delivery is pending.",
+    "why": "Build the reminder without adding it to the planner message"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "        && t.delivery_issue().is_none()\n",
+    "replace": "",
+    "why": "Suggest pressing Send even after delivery was attempted"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "        && t.has_visible_draft_edit()\n",
+    "replace": "",
+    "why": "Suggest pressing Send based on a past edit without checking the current composer"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "        && t.wants_delivery()\n",
+    "replace": "",
+    "why": "Suggest pressing Send even when the latest user request withdraws or postpones delivery"
+  }
+]

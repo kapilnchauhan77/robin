@@ -1,25 +1,27 @@
 # made by 100x verify mutate
 # command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- grammar::tests sites::tests
-# defect: crates/robind/src/grammar.rs:282 edit: Allow a browser shortcut in a screenwriting editor with a browser word in its name.
+# defect: crates/robind/src/grammar.rs:353 word: "for" becomes "please"
 # exit: 101
-# digest: 13fbcf84e29be9c6
-FAIL  instant-grammar. a planted defect made the check fail at crates/robind/src/grammar.rs:282: edit: Allow a browser shortcut in a screenwriting editor with a browser word in its name. (exit 101)
-running 26 tests
-................ 16/26
-grammar::tests::where_a_key_command_holds_is_the_app_in_front --- FAILED
-.........
+# digest: 688e059e3c4aaea8
+FAIL  instant-grammar. a planted defect made the check fail at crates/robind/src/grammar.rs:353: word: "for" becomes "please" (exit 101)
+running 28 tests
+.... 4/28
+grammar::tests::for_me_after_a_whole_shortcut_is_courtesy_and_nothing_else_is --- FAILED
+.......................
 failures:
 
----- grammar::tests::where_a_key_command_holds_is_the_app_in_front stdout ----
+---- grammar::tests::for_me_after_a_whole_shortcut_is_courtesy_and_nothing_else_is stdout ----
 
-thread 'grammar::tests::where_a_key_command_holds_is_the_app_in_front' (140951612) panicked at crates/robind/src/grammar.rs:634:9:
-assertion failed: !Where::Browser.holds("Arc Studio")
+thread 'grammar::tests::for_me_after_a_whole_shortcut_is_courtesy_and_nothing_else_is' (143540254) panicked at crates/robind/src/grammar.rs:723:9:
+assertion `left == right` failed
+  left: None
+ right: Some(("cmd+t", Tabbed, false))
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    grammar::tests::where_a_key_command_holds_is_the_app_in_front
+    grammar::tests::for_me_after_a_whole_shortcut_is_courtesy_and_nothing_else_is
 
-test result: FAILED. 25 passed; 1 failed; 0 ignored; 0 measured; 1548 filtered out; finished in 0.01s
+test result: FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 1565 filtered out; finished in 0.01s
 
 error: test failed, to rerun pass `-p robind --lib`

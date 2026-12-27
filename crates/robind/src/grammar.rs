@@ -346,9 +346,17 @@ fn strip_courtesy(norm: &str) -> Vec<&str> {
             t.pop();
         }
         if t.len() == before {
-            return t;
+            break;
         }
     }
+    // "new tab for me": the user's manners, once, and only after something is left to ask for.
+    if t.len() > 2 && t.ends_with(&["for", "me"]) {
+        t.truncate(t.len() - 2);
+        while t.last() == Some(&"please") {
+            t.pop();
+        }
+    }
+    t
 }
 
 /// The instant command that `raw` is the whole of, in the user's spelling. Whole phrase only: "undo the last paragraph"
@@ -411,7 +419,16 @@ fn link(raw: &str) -> Option<Instant> {
     }
     for p in [&["go", "to"][..], &["open", "up"], &["switch", "to"], &["open"], &["launch"], &["start"]] {
         if starts(p, from) {
-            let target = rest(p.len());
+            // "go to github.com for me": courtesy, once, never the whole of what follows. Not for a search: its words are the query's.
+            let first = from + p.len();
+            let mut stop = end;
+            if stop > first + 2 && low[stop - 2] == "for" && low[stop - 1] == "me" {
+                stop -= 2;
+                if stop > first + 1 && low[stop - 1] == "please" {
+                    stop -= 1;
+                }
+            }
+            let target = words[first..stop].join(" ");
             return crate::sites::address(target.strip_prefix("the ").unwrap_or(&target)).map(|url| Instant::Url { url });
         }
     }
@@ -690,6 +707,64 @@ mod tests {
         for no in ["go to github", "open notes.md", "open build.sh", "go to sleep", "open file:///etc/passwd", "open javascript:alert(1)", "go to github.com and star the repo", "search the web for", "google", "open ~/Desktop", "go to Dana's chat"] {
             assert_eq!(u(no), None, "{no}");
         }
+    }
+
+    #[test]
+    fn for_me_after_a_whole_shortcut_is_courtesy_and_nothing_else_is() {
+        let u = |t: &str| match instant(t) {
+            Some(Instant::Url { url }) => Some(url),
+            _ => None,
+        };
+        let s = |t: &str| match instant(t) {
+            Some(Instant::Scroll { dir, lines }) => Some((dir, lines)),
+            _ => None,
+        };
+        // The same phrase, the same key, the same place and the same ask as without the courtesy.
+        assert_eq!(key("new tab for me"), Some(("cmd+t", Where::Tabbed, false)));
+        assert_eq!(key("refresh the page for me"), Some(("cmd+r", Where::Browser, false)));
+        assert_eq!(key("Can you reload for me, please?"), Some(("cmd+r", Where::Browser, false)));
+        assert_eq!(key("please go back for me please"), Some(("cmd+[", Where::BrowserOrFinder, false)));
+        assert_eq!(key("new tab please for me"), Some(("cmd+t", Where::Tabbed, false)));
+        assert_eq!(key("save it for me"), Some(("cmd+s", Where::Anywhere, true)));
+        assert_eq!(key("paste for me"), Some(("cmd+v", Where::Anywhere, true)));
+        assert_eq!(s("scroll up a bit for me"), Some(("up", 2)));
+        assert_eq!(s("scroll down for me"), Some(("down", 5)));
+        assert_eq!(s("page down for me"), Some(("down", 25)));
+        assert_eq!(instant("again for me"), Some(Instant::Repeat { dir: None, lines: None }));
+        assert_eq!(u("go to github.com for me").as_deref(), Some("https://github.com"));
+        assert_eq!(u("could you open up example.org/docs?page=2 for me please").as_deref(), Some("https://example.org/docs?page=2"));
+        assert_eq!(u("go to github dot com slash newest for me").as_deref(), Some("https://github.com/newest"));
+        assert_eq!(u("go to localhost:3000 for me.").as_deref(), Some("http://localhost:3000"));
+        // Once only, and only at the end of the whole phrase.
+        for no in [
+            "new tab for me for me", "undo for for me", "for me", "for me new tab", "new tab for me and open github", "undo and redo for me", "undo the last paragraph for me", "reload the build for me",
+            "new tab with github for me", "scroll for me", "scroll down to the pricing section for me", "scroll down and click buy for me", "do undo for me and copy that",
+        ] {
+            assert_eq!(instant(no), None, "{no}");
+        }
+        // No new address, no partial one, no other scheme, no name that is an app or a site.
+        for no in [
+            "go to for me", "go to github for me", "go to github.com and star the repo for me", "go to github dot com slash for me", "go to github dot com for me for me", "open notes.md for me",
+            "open file:///etc/passwd for me", "open javascript:alert(1) for me", "go to sleep for me", "open ~/Desktop for me", "go to Dana's chat for me",
+        ] {
+            assert_eq!(u(no), None, "{no}");
+        }
+        // A search keeps every word it was given.
+        assert_eq!(u("google rust lifetimes for me").as_deref(), Some("https://www.google.com/search?q=rust%20lifetimes%20for%20me"));
+        assert_eq!(u("search the web for weather in Paris for me please").as_deref(), Some("https://www.google.com/search?q=weather%20in%20Paris%20for%20me"));
+        assert_eq!(u("google for me").as_deref(), Some("https://www.google.com/search?q=for%20me"));
+    }
+
+    #[test]
+    fn go_to_a_name_for_me_is_open_for_me_when_the_name_is_exact() {
+        let mut i = idx();
+        assert_eq!(open_word("go to calculator for me".into(), &mut i), "open calculator for me");
+        assert_eq!(open_word("go to github for me".into(), &mut i), "open github for me");
+        for said in ["go to the next slide and click send for me", "go to calc for me", "switch to dark mode for me"] {
+            assert_eq!(open_word(said.into(), &mut i), said, "{said}");
+        }
+        let p = parse("open calculator for me").unwrap();
+        assert_eq!(p.targets, ["calculator"]);
     }
 
     #[test]

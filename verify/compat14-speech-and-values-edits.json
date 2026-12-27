@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "        runningLocale.isEmpty || Tongues.canonical(locale) != Tongues.canonical(runningLocale)",
+    "replace": "        runningLocale.isEmpty ? !Tongues.isEnglish(locale) : Tongues.base(locale) != Tongues.base(runningLocale)",
+    "why": "Accept a delayed callback from a previous locale in the same language."
+  }
+]

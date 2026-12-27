@@ -22,14 +22,32 @@ extension AppNames {
         name = file
         guard let b = Bundle(url: u) else { return }
         bundleID = b.bundleIdentifier ?? ""
-        let languages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
         let keys = ["CFBundleDisplayName", "CFBundleName"], raw = keys.compactMap { b.infoDictionary?[$0] as? String }
-        // Not `localizedInfoDictionary`: that one follows the languages of Robin, which has English only.
-        let shown = keys.map { ($0, b.localizedString(forKey: $0, value: b.infoDictionary?[$0] as? String, table: "InfoPlist", localizations: languages)) }
-            // The key itself: the app has no such name.
-            .filter { $0.1 != $0.0 }.map(\.1)
+        let shown = Self.localizedNames(in: b, keys: keys, preferences: Locale.preferredLanguages)
         others = (shown + raw).map(plainName).filter { !$0.isEmpty }
         name = others.first ?? file
+    }
+
+    static func localizedNames(in bundle: Bundle, keys: [String], preferences: [String], useLegacyLookup: Bool = false) -> [String] {
+        let chosen: Bundle?
+        if #available(macOS 15.4, *), !useLegacyLookup {
+            let languages = preferences.map { Locale.Language(identifier: $0) }
+            return keys.compactMap { key in
+                let value = bundle.localizedString(forKey: key, value: bundle.infoDictionary?[key] as? String,
+                                                   table: "InfoPlist", localizations: languages)
+                return value == key ? nil : value
+            }
+        }
+        // Look up the selected localization in the other app, independently of Robin's own bundle.
+        let preferred = Bundle.preferredLocalizations(from: bundle.localizations, forPreferences: preferences)
+        chosen = preferred.lazy.compactMap { language in
+            bundle.url(forResource: language, withExtension: "lproj").flatMap(Bundle.init(url:))
+        }.first
+        return keys.compactMap { key in
+            let fallback = bundle.infoDictionary?[key] as? String
+            let value = chosen?.localizedString(forKey: key, value: fallback, table: "InfoPlist") ?? fallback
+            return value == key ? nil : value
+        }
     }
 
     init(_ a: NSRunningApplication) {

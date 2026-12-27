@@ -67,6 +67,14 @@ struct SettingsGroup<Rows: View>: View {
             if !title.isEmpty {
                 Text(title).font(.body.weight(.semibold)).foregroundStyle(Look.text).padding(.leading, 12).accessibilityAddTraits(.isHeader)
             }
+            groupRows
+                .background(Look.group, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            if !foot.isEmpty { SmallText(foot, widest: .infinity).padding(.horizontal, 12) }
+        }
+    }
+
+    @ViewBuilder private var groupRows: some View {
+        if #available(macOS 15, *) {
             Group(subviews: rows) { list in
                 VStack(spacing: 0) {
                     ForEach(list) { row in
@@ -76,8 +84,14 @@ struct SettingsGroup<Rows: View>: View {
                     }
                 }
             }
-            .background(Look.group, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            if !foot.isEmpty { SmallText(foot, widest: .infinity).padding(.horizontal, 12) }
+        } else {
+            // SwiftUI lays out the builder’s children in order. Only the gaps show the line color.
+            VStack(spacing: 1 / scale) {
+                Group { rows }.frame(maxWidth: .infinity).background(Look.group)
+            }
+            .background {
+                Rectangle().fill(Look.line).padding(.horizontal, 12)
+            }
         }
     }
 }

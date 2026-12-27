@@ -91,6 +91,7 @@ enum Vocabulary {
         return picked.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }.prefix(limit).map { $0.0 }
     }
 
+    @available(macOS 26, *)
     static func context(language: Tongue? = nil) -> AnalysisContext {
         let c = AnalysisContext()
         let w = words(language: language)
